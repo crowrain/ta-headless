@@ -20,7 +20,7 @@
  	var tickDur, aiTick []int32
  	var gc0 gcRead
  	gc0.read()
-@@ -1289,7 +1292,19 @@
+@@ -1289,7 +1292,20 @@
  		}
  		if trace != nil && tick%req.TraceEvery == 0 {
  			walk = sess.Units.AppendLiveSliced(walk[:0])
@@ -32,8 +32,9 @@
 +					Map string `json:"map"`
 +					WorldW int32 `json:"world_w"`
 +					WorldH int32 `json:"world_h"`
++					Spots interface{} `json:"spots"`
 +					Frame ArenaFrame `json:"frame"`
-+				}{req.Map, trace.WorldW, trace.WorldH, frame}
++				}{req.Map, trace.WorldW, trace.WorldH, trace.Spots, frame}
 +				if data, err := json.Marshal(payload); err == nil {
 +					fmt.Printf("TA_FRAME %s\n", data)
 +				}
