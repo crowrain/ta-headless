@@ -17,6 +17,8 @@ parser.add_argument('--ticks', type=int, default=2700)
 parser.add_argument('--interval', type=int, default=300)
 parser.add_argument('--trace-every', type=int, default=300, help='map snapshot interval in game ticks (30 ticks = 1 second)')
 parser.add_argument('--level', choices=('easy', 'medium', 'hard'), default='hard', help='battle difficulty for retail planner')
+parser.add_argument('--opponent', choices=('retail', 'scripted', 'utility', 'tactics', 'util+tac'), default='retail', help='opponent brain')
+parser.add_argument('--opponent-persona', choices=('easy', 'medium', 'hard', 'max'), default='hard', help='persona for non-retail opponents; ignored by retail')
 parser.add_argument('--root', type=Path, required=True, help='installed Total Annihilation data directory')
 parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
 parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
@@ -44,7 +46,7 @@ root = args.root.expanduser()
 game_cmd = [str(arena), 'match', '-root', str(root), '-map', args.map,
             '-seed', str(args.seed), '-raw-seed', '-ticks', str(args.ticks), '-level', args.level,
             '-p', f'llm:medium:0:think={args.interval},react=1', '-p',
-            'retail:medium:1', '-out', str(report_path),
+            f'{args.opponent}:{args.opponent_persona}:1', '-out', str(report_path),
             '-trace', str(trace_path), '-trace-every', str(args.trace_every)]
 patch_lines = ['- id: agent-default-model', '  config:',
                f'    provider: {args.provider}', f'    model: {args.model}']
