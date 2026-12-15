@@ -17,6 +17,7 @@ git init -q "$build_dir/nanolathe"
 git -C "$build_dir/nanolathe" remote add origin https://github.com/nanolathe-gg/nanolathe.git
 git -C "$build_dir/nanolathe" fetch -q --depth 1 origin "$revision"
 git -C "$build_dir/nanolathe" checkout -q --detach FETCH_HEAD
+git -C "$build_dir/nanolathe" apply "$project_root/engine/economy-report.patch"
 cp "$project_root/engine/brain_llm.go" "$build_dir/nanolathe/cmd/ai-arena/brain_llm.go"
 mkdir -p "$(dirname -- "$output")"
 (cd "$build_dir/nanolathe" && go build -o "$output" ./cmd/ai-arena)

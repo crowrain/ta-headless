@@ -1,0 +1,132 @@
+diff --git a/internal/economy/admission.go b/internal/economy/admission.go
+index b820e4e9..ca91e885 100644
+--- a/internal/economy/admission.go
++++ b/internal/economy/admission.go
+@@ -124,7 +124,7 @@ func (s *Service) settleOneResource(p int, res Res, w *units.World, totals resou
+ 	// Write closing stock; preserve single precision per [05 "Player slot"] and I2.
+ 	// The caller (tick/settlement pass) will later clamp to rebuilt capacity and
+ 	// carry fractional overflow to waste per [05 "Stocks, counters, and waste"] C10.
+-	_ = pool // keep for signpost; closingStock already float32.
++	player.ArenaPaid[res] += float64(pool) - float64(closingStock)
+ 	player.Stock[res] = closingStock
+ }
+ 
+diff --git a/internal/economy/ledger.go b/internal/economy/ledger.go
+index 8174574a..c23becac 100644
+--- a/internal/economy/ledger.go
++++ b/internal/economy/ledger.go
+@@ -59,6 +59,10 @@ type Player struct {
+ 	Waste         [2]float64
+ 	TotalProduced [2]float64
+ 	TotalConsumed [2]float64
++	// ArenaPaid tracks actual resource payments, separate from requested use.
++	ArenaPaid [2]float64
++	ArenaTransfersOut [2]float64
++	ArenaDirectCredit [2]float64
+ 	// Kill/loss counters are the signed 16-bit per-player words consumed by
+ 	// the result helper. They are written at the death finalization boundary,
+ 	// not reconstructed from the remaining live pool [06 §12.1][08 R-CAMP-01 §7].
+@@ -588,7 +592,9 @@ func debitCloakToBucket(p *Player, b *Bucket, cost float32) bool {
+ 	if need > p.Stock[Energy] {
+ 		return false
+ 	}
++	beforeStock := p.Stock[Energy]
+ 	p.Stock[Energy] = float32(float64(p.Stock[Energy]) - float64(need))
++	p.ArenaPaid[Energy] += float64(beforeStock) - float64(p.Stock[Energy])
+ 	b.Requested = float32(float64(b.Requested) + float64(need))
+ 	return true
+ }
+@@ -729,9 +735,12 @@ func ImmediateDebit(p *Player, buckets *[2]Bucket, energy, metal float32) bool {
+ 	if buckets == nil {
+ 		buckets = &p.Mirror
+ 	}
++	energyBefore, metalBefore := p.Stock[Energy], p.Stock[Metal]
+ 	p.Stock[Energy] = float32(float64(p.Stock[Energy]) - float64(energy))
+ 	buckets[Energy].Requested = float32(float64(buckets[Energy].Requested) + float64(energy))
+ 	p.Stock[Metal] = float32(float64(p.Stock[Metal]) - float64(metal))
++	p.ArenaPaid[Energy] += float64(energyBefore) - float64(p.Stock[Energy])
++	p.ArenaPaid[Metal] += float64(metalBefore) - float64(p.Stock[Metal])
+ 	buckets[Metal].Requested = float32(float64(buckets[Metal].Requested) + float64(metal))
+ 	return true
+ }
+@@ -766,7 +775,9 @@ func (s *Service) transfer(src, dst *Player, res Res, amount float32) {
+ 	// Credit still proceeds when unordered stock refuses the direct debit.
+ 	// Only the selected resource participates [05 R-SHARE-01 §2].
+ 	if amount <= src.Stock[res] {
++		before := src.Stock[res]
+ 		src.Stock[res] = float32(float64(src.Stock[res]) - float64(amount))
++		src.ArenaTransfersOut[res] += float64(before) - float64(src.Stock[res])
+ 		src.Mirror[res].Requested = float32(float64(src.Mirror[res].Requested) + float64(amount))
+ 	}
+ 	// The credit runs the discount ladder on the RECIPIENT's record, so a
+@@ -781,5 +792,7 @@ func CreditSpawn(p *Player, res Res, amount float32) {
+ 	if p == nil {
+ 		return
+ 	}
++	before := p.Stock[res]
+ 	p.Stock[res] += amount
++	p.ArenaDirectCredit[res] += float64(p.Stock[res]) - float64(before)
+ }
+diff --git a/internal/headless/arena.go b/internal/headless/arena.go
+index 178e1fbc..537b55e6 100644
+--- a/internal/headless/arena.go
++++ b/internal/headless/arena.go
+@@ -420,6 +420,7 @@ type ArenaPlayerResult struct {
+ 	Commands      aikit.ApplyStats `json:"commands"`
+ 	Cost          ArenaCost        `json:"cost"`
+ 	Series        []ArenaSample    `json:"series"`
++	Resources     map[string]ArenaResourceTotals `json:"resources"`
+ 	// FirstAttack is the tick this player first destroyed a finished unit
+ 	// of another player (credited as in ValueKilled, to the side that
+ 	// damaged it last): the human benchmark's "first kill" milestone, for
+@@ -460,6 +461,18 @@ type ArenaPlayerResult struct {
+ 	HeldLast []ArenaHeld `json:"held_last,omitempty"`
+ }
+ 
++// ArenaResourceTotals records economy settlement totals, in resource units.
++type ArenaResourceTotals struct {
++	InitialStock float32 `json:"initial_stock"`
++	Produced float64 `json:"produced"`
++	Requested float64 `json:"requested"`
++	Paid float64 `json:"paid"`
++	Waste float64 `json:"waste"`
++	FinalStock float32 `json:"final_stock"`
++	DirectCredit float64 `json:"direct_credit"`
++	TransfersOut float64 `json:"transfers_out"`
++}
++
+ // ArenaHeld is one held unit at the end of a match.
+ type ArenaHeld struct {
+ 	Unit    string `json:"unit"`
+@@ -1080,6 +1093,10 @@ func playArena(req ArenaRequest, sess *session.Session) (ArenaResult, error) {
+ 		log = io.Discard
+ 	}
+ 	n := len(req.Players)
++	// Snapshot the initialized ledger, including any spawn credits, so the
++	// report measures only transactions made during this match.
++	ledgerStart := make([]economy.Player, n)
++	copy(ledgerStart, sess.Econ.Players[:n])
+ 	probe := newArenaProbe(req.MeasureAllocs)
+ 	var drained []frame.EventView
+ 	table := aikit.BuildTable(sess.Catalog, sess.Rules.Construction)
+@@ -1355,6 +1372,20 @@ func playArena(req ArenaRequest, sess *session.Session) (ArenaResult, error) {
+ 		if i < len(sess.Econ.Players) {
+ 			pr.Kills = int32(sess.Econ.Players[i].Kills)
+ 			pr.Losses = int32(sess.Econ.Players[i].Losses)
++			ledger := &sess.Econ.Players[i]
++			pr.Resources = make(map[string]ArenaResourceTotals, 2)
++			for name, resource := range map[string]economy.Res{"metal": economy.Metal, "energy": economy.Energy} {
++				initial := &ledgerStart[i]
++				pr.Resources[name] = ArenaResourceTotals{
++					InitialStock: initial.Stock[resource],
++					Produced: ledger.TotalProduced[resource] - initial.TotalProduced[resource],
++					Requested: ledger.TotalConsumed[resource] - initial.TotalConsumed[resource],
++					Paid: ledger.ArenaPaid[resource] - initial.ArenaPaid[resource],
++					Waste: ledger.Waste[resource] - initial.Waste[resource], FinalStock: ledger.Stock[resource],
++					DirectCredit: ledger.ArenaDirectCredit[resource] - initial.ArenaDirectCredit[resource],
++					TransfersOut: ledger.ArenaTransfersOut[resource] - initial.ArenaTransfersOut[resource],
++				}
++			}
+ 		}
+ 		if len(series[i]) > 0 {
+ 			s := series[i][len(series[i])-1]

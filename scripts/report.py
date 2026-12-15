@@ -52,7 +52,27 @@ for player in players:
                          ('Потеряно всего', player['losses'])]:
         parts.append(f'<div class="card"><div class="muted">{esc(label)}</div>'
                      f'<div class="value">{esc(value)}</div></div>')
-    parts.append('</div><h3>Создано по типам</h3>')
+    parts.append('</div><h3>Экономика</h3>')
+    resources = player.get('resources')
+    if resources:
+        parts.append('<p class="muted">За всю партию: поступления в расчёт экономики, '
+                     'фактически оплаченный расход, переполнение хранилищ и итоговый запас. '
+                     'Поступления могут включать переработку и полученные ресурсы; '
+                     'начальный запас в них не входит.</p>')
+        parts.append('<table><thead><tr><th>Ресурс</th><th class="num">В начале</th><th class="num">Поступило</th>'
+                     '<th class="num">Потрачено</th><th class="num">Переполнение</th>'
+                     '<th class="num">В конце</th></tr></thead><tbody>')
+        for key, title in [('metal', 'Металл'), ('energy', 'Энергия')]:
+            resource = resources[key]
+            values = [resource['initial_stock'], resource['produced'], resource['paid'], resource['waste'], resource['final_stock']]
+            parts.append(f'<tr><td>{title}</td>' + ''.join(f'<td class="num">{value:,.1f}</td>' for value in values) + '</tr>')
+        parts.append('</tbody></table>')
+        if any(resources[k].get('direct_credit', 0) or resources[k].get('transfers_out', 0) for k in ('metal', 'energy')):
+            parts.append('<p class="muted">Отдельно зафиксированы прямые начисления или передачи ресурсов; '
+                         'их значения доступны в JSON-отчёте.</p>')
+    else:
+        parts.append('<p class="muted">Накопительные показатели ресурсов не записывались в этой партии.</p>')
+    parts.append('<h3>Создано по типам</h3>')
     if built:
         maximum = max(built.values()) or 1
         parts.append('<div role="img" aria-label="Количество созданных объектов по типам">')
