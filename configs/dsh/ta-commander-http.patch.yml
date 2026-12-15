@@ -1,0 +1,50 @@
+# Overlay for a copy of the headless profile. Adjust host paths before use.
+- id: agent-default-model
+  config:
+    provider: basalt-42
+    model: Qwen4-35B-A3B-NVFP4-Basalt-Peer
+- id: mcp-tavily
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-web
+  disabled: true
+- insert:
+    - id: mcp-ta
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ta
+        transport: streamable-http
+        url: http://127.0.0.1:18792/mcp
+        headers:
+          Authorization: !!js "'Bearer ' + process.env.TA_MCP_TOKEN"
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 30000
+        failOnStartupError: true
+        reconnect:
+          enabled: true
+          initialDelayMs: 500
+          maxDelayMs: 5000
+          maxAttempts: 10

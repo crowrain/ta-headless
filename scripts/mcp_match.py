@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 import copy
+import hmac
 import json
 import signal
 from pathlib import Path
@@ -162,19 +163,20 @@ class MatchRuntime:
                 raise ValueError('turn submission limit reached')
             offset = len(self.pending)
             proposed = self.pending + copy.deepcopy(commands)
-            _, decisions = OrderValidator.validate(current['observation'], {'commands': proposed})
+            normalized, decisions = OrderValidator.validate(current['observation'], {'commands': proposed})
             new_decisions = copy.deepcopy(decisions[offset:])
             for index, decision in enumerate(new_decisions):
                 decision['index'] = index
             result = {'match_id': match_id, 'turn_id': turn_id, 'observation_id': observation_id,
                       'request_id': request_id, 'status': 'queued_at_bridge',
                       'decisions': new_decisions}
-            self.pending = proposed
+            # Rejected proposals are not queued and can be corrected in a later call.
+            self.pending = normalized['commands']
             self.submissions[request_id] = (copy.deepcopy(commands), copy.deepcopy(result))
             self.journal.write('submission', **result, proposed=commands)
             return result
 
-    def finish_turn(self, match_id, turn_id, observation_id):
+    def finish_turn(self, match_id, turn_id, observation_id, discard_orders=False):
         with self.lock:
             if match_id != self.manager.match_id:
                 raise ValueError('wrong match_id')
@@ -182,7 +184,9 @@ class MatchRuntime:
             if key in self.manager.results:
                 return copy.deepcopy(self.manager.results[key])
             current = self._turn(match_id, turn_id, observation_id)
-            return self._send_locked(current)
+            if discard_orders:
+                self.pending = []
+            return self._send_locked(current, error='orders discarded by controller' if discard_orders else '')
 
     def close(self):
         with self.lock:
@@ -202,6 +206,9 @@ class MatchRuntime:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--transport', choices=('stdio', 'streamable-http'), default='stdio')
+    parser.add_argument('--http-port', type=int, default=18792)
+    parser.add_argument('--token-file', type=Path, help='private bearer-token file; required for HTTP')
     parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
     parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
     parser.add_argument('--map', default='The Pass')
@@ -216,33 +223,56 @@ def main():
     args = parser.parse_args()
     if args.seed < 0 or min(args.ticks, args.interval, args.trace_every, args.turn_timeout) <= 0:
         parser.error('seed must be nonnegative and intervals, ticks and timeout must be positive')
+    if not 1 <= args.http_port <= 65535:
+        parser.error('http-port must be between 1 and 65535')
+    token = None
+    if args.transport == 'streamable-http':
+        if args.token_file is None:
+            parser.error('--token-file is required for HTTP')
+        token_path = args.token_file.expanduser()
+        if token_path.stat().st_mode & 0o077:
+            parser.error('token file must not be accessible to group or others')
+        token = token_path.read_text(encoding='utf-8').strip()
+        if len(token) < 32 or not token.isascii() or not token.isprintable() or ' ' in token:
+            parser.error('token must be at least 32 printable ASCII characters without spaces')
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError:
         parser.error('MCP SDK is missing; install requirements-mcp.txt')
-    runtime = MatchRuntime(args)
-    mcp = FastMCP('TA match bridge')
+    # DSH probes stdio servers in a disposable process before connecting.
+    # Defer the match until a tool is called, so discovery cannot start a game.
+    runtime = None
+    runtime_lock = threading.Lock()
+
+    def get_runtime():
+        nonlocal runtime
+        with runtime_lock:
+            if runtime is None:
+                runtime = MatchRuntime(args)
+            return runtime
+
+    mcp = FastMCP('TA match bridge', host='127.0.0.1', port=args.http_port)
 
     @mcp.tool()
     def get_observation() -> dict:
         """Return the latest player observation, or the match state while no turn is open."""
-        return runtime.observation()
+        return get_runtime().observation()
 
     @mcp.tool()
     def submit_orders(match_id: str, turn_id: int, observation_id: str,
                       request_id: str, commands: list[dict]) -> dict:
-        """Queue commands for an open turn. Reuse request_id only when retrying the same request."""
-        return runtime.submit(match_id, turn_id, observation_id, request_id, commands)
+        """Queue commands for an open turn. Each command uses kind and actor; build uses product, x, z, spot; produce uses product, count; move uses x, z; attack uses target. Reuse request_id only for identical retries."""
+        return get_runtime().submit(match_id, turn_id, observation_id, request_id, commands)
 
     @mcp.tool()
-    def finish_turn(match_id: str, turn_id: int, observation_id: str) -> dict:
-        """Send the queued orders once. This does not confirm their execution by the engine."""
-        return runtime.finish_turn(match_id, turn_id, observation_id)
+    def finish_turn(match_id: str, turn_id: int, observation_id: str, discard_orders: bool = False) -> dict:
+        """Send queued orders once; discard_orders sends an empty fallback batch instead."""
+        return get_runtime().finish_turn(match_id, turn_id, observation_id, discard_orders)
 
     @mcp.tool()
     def get_units(unit_type: str = '', built: bool | None = None) -> dict:
         """List own units in the current observation, optionally filtered by type and completion."""
-        obs = runtime.observation()
+        obs = get_runtime().observation()
         units = [u for u in obs.get('units', []) if (not unit_type or u.get('type', '').lower() == unit_type.lower())
                  and (built is None or u.get('built') == built)]
         return {'state': obs['state'], 'turn_id': obs.get('turn_id'), 'units': units}
@@ -250,14 +280,14 @@ def main():
     @mcp.tool()
     def get_enemy_contacts() -> dict:
         """List contacts in the current player observation; absence does not mean destruction."""
-        obs = runtime.observation()
+        obs = get_runtime().observation()
         return {'state': obs['state'], 'turn_id': obs.get('turn_id'), 'last_seen_tick': obs.get('tick'),
                 'contacts': obs.get('enemies', [])}
 
     @mcp.tool()
     def get_build_options(actor: int) -> dict:
         """List the build options of a currently observed own unit."""
-        obs = runtime.observation()
+        obs = get_runtime().observation()
         unit = next((u for u in obs.get('units', []) if u.get('id') == actor), None)
         if unit is None:
             raise ValueError('own unit not found in current observation')
@@ -266,7 +296,7 @@ def main():
     @mcp.tool()
     def get_map_info() -> dict:
         """Return public map information available to the player."""
-        obs = runtime.observation()
+        obs = get_runtime().observation()
         keys = ('state', 'turn_id', 'tick', 'map_width', 'map_height', 'home', 'start_positions', 'metal_spots')
         return {key: obs[key] for key in keys if key in obs}
 
@@ -275,25 +305,44 @@ def main():
         """Return changes inferred from player observations, not omniscient arena events."""
         if not 1 <= limit <= 100:
             raise ValueError('limit must be between 1 and 100')
-        with runtime.lock:
-            return {'events': copy.deepcopy(list(runtime.events)[-limit:])}
+        with get_runtime().lock:
+            return {'events': copy.deepcopy(list(get_runtime().events)[-limit:])}
 
     @mcp.tool()
     def get_order_results(limit: int = 20) -> dict:
         """Return aggregate engine results observed on later turns, not per-command confirmations."""
         if not 1 <= limit <= 100:
             raise ValueError('limit must be between 1 and 100')
-        with runtime.lock:
-            return {'results': copy.deepcopy(list(runtime.results)[-limit:])}
+        with get_runtime().lock:
+            return {'results': copy.deepcopy(list(get_runtime().results)[-limit:])}
 
     def stop_on_sigterm(signum, frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
-        mcp.run(transport='stdio')
+        if args.transport == 'stdio':
+            mcp.run(transport='stdio')
+        else:
+            import uvicorn
+            app = mcp.streamable_http_app()
+
+            async def authenticated(scope, receive, send):
+                if scope['type'] == 'http':
+                    headers = dict(scope.get('headers', []))
+                    supplied = headers.get(b'authorization', b'')
+                    expected = ('Bearer ' + token).encode('ascii')
+                    if not hmac.compare_digest(supplied, expected):
+                        await send({'type': 'http.response.start', 'status': 401,
+                                    'headers': [(b'content-type', b'text/plain')]})
+                        await send({'type': 'http.response.body', 'body': b'Unauthorized'})
+                        return
+                await app(scope, receive, send)
+
+            uvicorn.run(authenticated, host='127.0.0.1', port=args.http_port, log_level='warning')
     finally:
-        runtime.close()
+        if runtime is not None:
+            runtime.close()
 
 
 if __name__ == '__main__':
