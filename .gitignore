@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+results/
+*.jsonl
+*.hpi
+*.HPI
+*.ccx
+*.CCX
+*.gp3
+*.GP3
+*.ufo
+*.UFO
+*.sav
+*.SAV
