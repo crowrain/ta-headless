@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 import copy
 import hmac
+import functools
 import json
 import signal
 from pathlib import Path
@@ -13,6 +14,7 @@ import time
 import uuid
 
 from match_service import ArenaProcess, MatchJournal, MatchManager, OrderValidator
+from match_memory import MatchMemory
 
 
 class MatchRuntime:
@@ -45,6 +47,7 @@ class MatchRuntime:
         try:
             self.arena = ArenaProcess(cmd)
             self.manager = MatchManager(self.arena, self.journal)
+            self.memory = MatchMemory(output / ('memory-' + stamp + '.json'), self.manager.match_id)
         except Exception:
             if self.arena is not None:
                 self.arena.close()
@@ -100,6 +103,7 @@ class MatchRuntime:
                         break
                     self.ready.clear()
                     self.current = self.manager.observe(obs)
+                    self.memory.record_observation(obs)
                     self.pending = []
                     self.submissions = {}
                     self._record_events(self.current)
@@ -146,6 +150,20 @@ class MatchRuntime:
             c = copy.deepcopy(self.current)
             return {**c['observation'], 'match_id': c['match_id'], 'turn_id': c['turn_id'],
                     'observation_id': c['observation_id'], 'state': self.manager.state}
+
+    def read_memory(self):
+        with self.lock:
+            current = self.current if self.manager.state == 'waiting_for_agent' else None
+            return self.memory.read(current)
+
+    def update_memory(self, match_id, turn_id, observation_id, expected_version, changes):
+        with self.lock:
+            current = self._turn(match_id, turn_id, observation_id)
+            result = self.memory.update(expected_version, changes, current['tick'])
+            self.journal.write('memory_update', match_id=match_id, turn_id=turn_id,
+                               observation_id=observation_id, tick=current['tick'],
+                               version=result['version'], changes=changes)
+            return self.memory.read(current)
 
     def submit(self, match_id, turn_id, observation_id, request_id, commands):
         with self.lock:
@@ -253,23 +271,57 @@ def main():
 
     mcp = FastMCP('TA match bridge', host='127.0.0.1', port=args.http_port)
 
+    def journal_tool(func):
+        @functools.wraps(func)
+        def wrapped(*arguments, **keywords):
+            bridge = get_runtime()
+            try:
+                result = func(*arguments, **keywords)
+            except Exception as exc:
+                with bridge.lock:
+                    bridge.journal.write('tool_call', match_id=bridge.manager.match_id,
+                                         tool=func.__name__, arguments=keywords, error=str(exc))
+                raise
+            with bridge.lock:
+                bridge.journal.write('tool_call', match_id=bridge.manager.match_id,
+                                     tool=func.__name__, arguments=keywords, result=result)
+            return result
+        return wrapped
+
     @mcp.tool()
+    @journal_tool
     def get_observation() -> dict:
         """Return the latest player observation, or the match state while no turn is open."""
         return get_runtime().observation()
 
     @mcp.tool()
+    @journal_tool
     def submit_orders(match_id: str, turn_id: int, observation_id: str,
                       request_id: str, commands: list[dict]) -> dict:
         """Queue commands for an open turn. Each command uses kind and actor; build uses product, x, z, spot; produce uses product, count; move uses x, z; attack uses target. Reuse request_id only for identical retries."""
         return get_runtime().submit(match_id, turn_id, observation_id, request_id, commands)
 
     @mcp.tool()
+    @journal_tool
     def finish_turn(match_id: str, turn_id: int, observation_id: str, discard_orders: bool = False) -> dict:
         """Send queued orders once; discard_orders sends an empty fallback batch instead."""
         return get_runtime().finish_turn(match_id, turn_id, observation_id, discard_orders)
 
     @mcp.tool()
+    @journal_tool
+    def read_match_memory() -> dict:
+        """Read bounded commander memory and timestamped observation-derived contact history."""
+        return get_runtime().read_memory()
+
+    @mcp.tool()
+    @journal_tool
+    def update_match_memory(match_id: str, turn_id: int, observation_id: str,
+                            expected_version: int, changes: dict) -> dict:
+        """Update selected fields: objective (string); plan, assignments, tasks, strategy_changes (arrays of strings); known_events and enemy_hypotheses (arrays of {tick, text}). Arrays replace previous values. Historical contacts are maintained by the bridge and cannot be edited. Read memory first and use its version."""
+        return get_runtime().update_memory(match_id, turn_id, observation_id, expected_version, changes)
+
+    @mcp.tool()
+    @journal_tool
     def get_units(unit_type: str = '', built: bool | None = None) -> dict:
         """List own units in the current observation, optionally filtered by type and completion."""
         obs = get_runtime().observation()
@@ -278,6 +330,7 @@ def main():
         return {'state': obs['state'], 'turn_id': obs.get('turn_id'), 'units': units}
 
     @mcp.tool()
+    @journal_tool
     def get_enemy_contacts() -> dict:
         """List contacts in the current player observation; absence does not mean destruction."""
         obs = get_runtime().observation()
@@ -285,6 +338,7 @@ def main():
                 'contacts': obs.get('enemies', [])}
 
     @mcp.tool()
+    @journal_tool
     def get_build_options(actor: int) -> dict:
         """List the build options of a currently observed own unit."""
         obs = get_runtime().observation()
@@ -294,6 +348,7 @@ def main():
         return {'turn_id': obs.get('turn_id'), 'actor': actor, 'options': unit.get('build_options', [])}
 
     @mcp.tool()
+    @journal_tool
     def get_map_info() -> dict:
         """Return public map information available to the player."""
         obs = get_runtime().observation()
@@ -301,6 +356,7 @@ def main():
         return {key: obs[key] for key in keys if key in obs}
 
     @mcp.tool()
+    @journal_tool
     def get_recent_events(limit: int = 20) -> dict:
         """Return changes inferred from player observations, not omniscient arena events."""
         if not 1 <= limit <= 100:
@@ -309,6 +365,7 @@ def main():
             return {'events': copy.deepcopy(list(get_runtime().events)[-limit:])}
 
     @mcp.tool()
+    @journal_tool
     def get_order_results(limit: int = 20) -> dict:
         """Return aggregate engine results observed on later turns, not per-command confirmations."""
         if not 1 <= limit <= 100:

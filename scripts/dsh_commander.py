@@ -13,7 +13,9 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 PROMPT = '''You command one turn of a Total Annihilation match. Use only mcp__ta__ tools.
-Call get_observation and use the exact match_id, turn_id, observation_id in all calls.
+Call get_observation and read_match_memory at the start of every turn. Use the exact
+match_id, turn_id, observation_id in all calls. Memory contact_history records past
+observations; only the current observation establishes visibility for attack.
 Choose at most one action per completed own unit, using exact build_options and current
 visible targets. Commands are objects with these fields:
 {"kind":"build","actor":number,"product":"unit key","x":number,"z":number,"spot":number}
@@ -23,8 +25,10 @@ visible targets. Commands are objects with these fields:
 Use a listed spot index for an extractor; use -1 for other buildings. Prioritise an
 extractor, energy, a factory, scouting and visible enemies. Do not interrupt a builder
 with a build order. An empty array is valid. Call submit_orders with commands and a
-request_id unique to this turn. Read its decisions, then call finish_turn with the
-same match and observation IDs. Stop after finishing exactly this turn. A queued
+request_id unique to this turn. Read its decisions. Before finishing, use update_match_memory with the
+current memory version to maintain the objective, short plan, tasks and any hypotheses.
+Use observed tick values for known_events and enemy_hypotheses; do not treat hypotheses
+as observed facts. Then call finish_turn. Stop after finishing exactly this turn. A queued
 command is not proof of execution; inspect last_result on the next turn.
 '''
 
