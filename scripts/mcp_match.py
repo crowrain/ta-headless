@@ -79,7 +79,13 @@ class MatchRuntime:
                                  'last_result': copy.deepcopy(obs.get('last_result')),
                                  'last_result_explained': copy.deepcopy(obs.get('last_result_explained')),
                                  'source': 'arena_aggregate'})
-            self._timeline('arena_result', current, result=copy.deepcopy(obs.get('last_result_explained')))
+            result = copy.deepcopy(obs.get('last_result'))
+            explanation = copy.deepcopy(obs.get('last_result_explained'))
+            self.journal.write('arena_result', match_id=current['match_id'],
+                               turn_id=self.previous_turn, observation_id=current['observation_id'],
+                               tick=current['tick'], result=result, explanation=explanation)
+            self._timeline('arena_result', current, submitted_turn_id=self.previous_turn, result=result,
+                           explanation=explanation)
         self._timeline('observation', current, metal=copy.deepcopy(obs.get('metal')),
                        energy=copy.deepcopy(obs.get('energy')), visible_contacts=len([c for c in obs.get('enemies', []) if c.get('visible')]))
         self.previous = copy.deepcopy(obs)
