@@ -45,6 +45,8 @@ class MatchRuntime:
                '-level', args.level, '-p', f'llm:medium:0:think={args.interval},react=1',
                '-p', f'{args.opponent}:{args.opponent_persona}:1', '-out', str(report),
                '-trace', str(trace), '-trace-every', str(args.trace_every)]
+        if args.unlimited:
+            cmd.append('-unlimited')
         self.arena = None
         try:
             self.arena = ArenaProcess(cmd)
@@ -78,7 +80,7 @@ class MatchRuntime:
                                        'actions': sent['actions'], 'error': error,
                                        'match_id': current['match_id'], 'turn_id': current['turn_id'],
                                        'observation_id': current['observation_id'],
-                                       'terminal_observation': current['tick'] >= self.args.ticks},
+                                       'terminal_observation': not self.args.unlimited and current['tick'] >= self.args.ticks},
                                       ensure_ascii=False) + '\n')
         self.run_log.flush()
         self.previous_turn = current['turn_id']
@@ -102,7 +104,7 @@ class MatchRuntime:
                     self.pending = []
                     self.submissions = {}
                     self._record_events(self.current)
-                    if obs['tick'] >= self.args.ticks:
+                    if not self.args.unlimited and obs['tick'] >= self.args.ticks:
                         self._send_locked(self.current)
                         continue
                 if not self.ready.wait(self.args.turn_timeout):
@@ -231,6 +233,7 @@ def main():
     parser.add_argument('--map', default='The Pass')
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--ticks', type=int, default=18000)
+    parser.add_argument('--unlimited', action='store_true', help='play without a tick limit')
     parser.add_argument('--interval', type=int, default=900)
     parser.add_argument('--trace-every', type=int, default=300)
     parser.add_argument('--turn-timeout', type=float, default=120)
@@ -316,7 +319,7 @@ def main():
     @journal_tool
     def update_match_memory(match_id: str, turn_id: int, observation_id: str,
                             expected_version: int, changes: dict) -> dict:
-        """Update selected fields: objective (string); plan, assignments, tasks, strategy_changes (arrays of strings); known_events and enemy_hypotheses (arrays of {tick, text}). Arrays replace previous values. Historical contacts are maintained by the bridge and cannot be edited. Read memory first and use its version."""
+        """Update only the fields you want to change. Read memory first and use its version. objective is a string; plan, assignments, tasks and strategy_changes are arrays of strings. For known_events and enemy_hypotheses, send entries as {tick, text} only: omit source and status, which the bridge adds. Each text is 1–300 characters. Tick must not exceed the current tick. Arrays replace previous values. Historical contacts cannot be edited. If rejected, correct the request and retry with the current version."""
         return get_runtime().update_memory(match_id, turn_id, observation_id, expected_version, changes)
 
     @mcp.tool()

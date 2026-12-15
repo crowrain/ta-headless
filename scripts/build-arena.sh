@@ -20,6 +20,7 @@ git -C "$build_dir/nanolathe" fetch -q --depth 1 origin "$revision"
 git -C "$build_dir/nanolathe" checkout -q --detach FETCH_HEAD
 git -C "$build_dir/nanolathe" apply "$project_root/engine/economy-report.patch"
 git -C "$build_dir/nanolathe" apply "$project_root/engine/live-frames.patch"
+git -C "$build_dir/nanolathe" apply "$project_root/engine/unlimited-match.patch"
 cp "$project_root/engine/brain_llm.go" "$build_dir/nanolathe/cmd/ai-arena/brain_llm.go"
 mkdir -p "$build_dir/nanolathe/cmd/ta-map-catalog"
 cp "$project_root/engine/map_catalog.go" "$build_dir/nanolathe/cmd/ta-map-catalog/main.go"

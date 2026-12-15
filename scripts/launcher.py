@@ -54,7 +54,7 @@ defaults = {k: getattr(args, k) for k in ('root','ssh_target','ssh_key','dsh_pat
 defaults.update({'map':'The Pass','seed':1234,'ticks':18000,'interval':900,'trace_every':300,
                  'level':'hard','opponent':'retail','opponent_persona':'hard'})
 lock = threading.Lock()
-state = {'status':'idle','lines':deque(maxlen=400),'exit_code':None,'files':{},'pid':None}
+state = {'status':'idle','lines':deque(maxlen=400),'exit_code':None,'files':{},'pid':None,'stop_requested':False}
 process = None
 preview_cache = {}
 live_frames = deque(maxlen=2000)
@@ -96,7 +96,7 @@ def run_job(cmd):
                     with lock: state['lines'].append(f'Ошибка подготовки {key}: {result.stderr[:1000]}')
         with lock:
             state['exit_code'] = code
-            state['status'] = 'completed' if code == 0 else 'failed'
+            state['status'] = 'stopped' if state.get('stop_requested') else 'completed' if code == 0 else 'failed'
     except Exception as exc:
         with lock:
             state['status'] = 'failed'
@@ -120,7 +120,10 @@ def build_command(data):
     for key, choices in {'level':('easy','medium','hard'), 'opponent':('retail','scripted','utility','tactics','util+tac'), 'opponent_persona':('easy','medium','hard','max')}.items():
         if data.get(key) not in choices: raise ValueError(f'Некорректное поле: {key}')
         values[key] = data[key]
+    unlimited = data.get('unlimited', False)
+    if not isinstance(unlimited, bool): raise ValueError('Некорректное поле: unlimited')
     cmd = [sys.executable, str(BASE/'scripts/run.py'), '--live', '--output-dir', str(output_dir)]
+    if unlimited: cmd.append('--unlimited')
     for k,v in values.items():
         if v != '': cmd.extend(['--'+k.replace('_','-'), str(v)])
     return cmd
@@ -210,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         global process, live_generation
         if not self.valid_host() or self.headers.get('Origin') != 'http://' + self.headers.get('Host',''):
             return self.respond(403,{'error':'Forbidden'})
-        if self.path not in ('/api/login','/api/start'): return self.respond(404,{'error':'Not found'})
+        if self.path not in ('/api/login','/api/start','/api/stop'): return self.respond(404,{'error':'Not found'})
         try:
             length = int(self.headers.get('Content-Length','0'))
             if length <= 0 or length > 16384: raise ValueError('Некорректный размер запроса')
@@ -232,13 +235,22 @@ class Handler(BaseHTTPRequestHandler):
                     sessions.add(session)
                 return self.respond(200,{'ok':True},headers={'Set-Cookie': f'ta_session={session}; HttpOnly; SameSite=Strict; Path=/'})
             if not self.authenticated(): return self.respond(401,{'error':'Требуется ключ доступа'})
+            if self.path == '/api/stop':
+                with lock:
+                    if state['status'] != 'running' or process is None or process.poll() is not None:
+                        return self.respond(409, {'error':'Нет активной партии'})
+                    state['stop_requested'] = True
+                    state['status'] = 'stopping'
+                    state['lines'].append('Остановка партии по запросу пользователя.')
+                    process.terminate()
+                return self.respond(200, {'ok':True})
             cmd = build_command(data)
             with lock:
-                if state['status'] == 'running': return self.respond(409,{'error':'Партия уже запущена'})
+                if state['status'] in ('running','stopping'): return self.respond(409,{'error':'Партия уже запущена'})
                 process = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
                 live_generation += 1
                 live_frames.clear()
-                state.update(status='running',lines=deque(maxlen=400),exit_code=None,files={},pid=process.pid,
+                state.update(status='running',lines=deque(maxlen=400),exit_code=None,files={},pid=process.pid,stop_requested=False,
                              battle={'map':data['map'],'root':data['root'],'trace_every':data['trace_every']})
                 threading.Thread(target=run_job,args=(cmd,),daemon=True).start()
             self.respond(200,{'ok':True})

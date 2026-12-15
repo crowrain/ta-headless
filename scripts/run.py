@@ -16,6 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--map', default='Great Divide')
 parser.add_argument('--seed', type=int, default=1234)
 parser.add_argument('--ticks', type=int, default=2700)
+parser.add_argument('--unlimited', action='store_true', help='play without a tick limit')
 parser.add_argument('--interval', type=int, default=300)
 parser.add_argument('--trace-every', type=int, default=300, help='map snapshot interval in game ticks (30 ticks = 1 second)')
 parser.add_argument('--live', action='store_true', help='stream trace frames to stdout')
@@ -52,6 +53,8 @@ game_cmd = [str(arena), 'match', '-root', str(root), '-map', args.map,
             '-p', f'llm:medium:0:think={args.interval},react=1', '-p',
             f'{args.opponent}:{args.opponent_persona}:1', '-out', str(report_path),
             '-trace', str(trace_path), '-trace-every', str(args.trace_every)]
+if args.unlimited:
+    game_cmd.append('-unlimited')
 patch_lines = ['- id: agent-default-model', '  config:',
                f'    provider: {args.provider}', f'    model: {args.model}']
 remote = ("umask 077; p=$(mktemp /tmp/dsh-ta-profile.XXXXXX.yml); "
@@ -87,7 +90,7 @@ try:
                 continue
             obs = json.loads(line[len('TA_OBS '):])
             current = manager.observe(obs)
-            if obs['tick'] >= args.ticks:
+            if not args.unlimited and obs['tick'] >= args.ticks:
                 # The arena stops at this tick, before any new batch can apply.
                 sent = manager.submit(manager.match_id, current['turn_id'],
                                       current['observation_id'], {'commands': []})
