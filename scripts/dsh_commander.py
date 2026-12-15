@@ -101,6 +101,18 @@ async def main(args):
                             await asyncio.sleep(0.5)
                             continue
                         ids = {key: observation[key] for key in ('match_id', 'turn_id', 'observation_id')}
+                        try:
+                            operator = await call('take_operator_instructions', ids)
+                        except RuntimeError:
+                            # A manual order may have closed this turn while it was being read.
+                            await asyncio.sleep(0.2)
+                            continue
+                        instructions = operator.get('instructions', [])
+                        turn_prompt = PROMPT
+                        if instructions:
+                            turn_prompt += ('\nOperator instructions for this turn (apply if possible; '
+                                            'explain any conflict or inability in your final summary):\n' +
+                                            json.dumps(instructions, ensure_ascii=False) + '\n')
                         command = [args.dsh_path, '--profile', args.profile, '--patch', str(args.patch.expanduser()),
                                    '--permission-mode', 'read-only', '--approval-policy', 'never', '--json']
                         if state.get('session_id'):
@@ -110,10 +122,17 @@ async def main(args):
                         log.write(json.dumps({'type': 'turn_start', **ids, 'time': time.time()}) + '\n')
                         proc = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=environment)
-                        proc.stdin.write(PROMPT.encode())
+                        proc.stdin.write(turn_prompt.encode())
                         await proc.stdin.drain()
                         proc.stdin.close()
+                        if instructions:
+                            try:
+                                await call('acknowledge_operator_instructions', {'match_id':match_id,
+                                    'turn_id':ids['turn_id'], 'instruction_ids':[item['id'] for item in instructions]})
+                            except RuntimeError as exc:
+                                log.write(json.dumps({'type':'instruction_ack_error', **ids, 'error':str(exc)}) + '\n')
 
+                        summaries = []
                         async def read_events():
                             async for line in proc.stdout:
                                 try:
@@ -126,6 +145,8 @@ async def main(args):
                                         raise RuntimeError('DSH returned an unexpected session id')
                                     state['session_id'] = session_id
                                     save_state(state_path, state)
+                                if event.get('type') == 'final' and isinstance(event.get('text'), str) and event['text'].strip():
+                                    summaries.append(event['text'][:12000])
                                 log.write(json.dumps({'type': 'dsh_event', **ids, 'event': event}, ensure_ascii=False) + '\n')
 
                         async def read_diagnostics():
@@ -150,6 +171,8 @@ async def main(args):
                             for reader in readers:
                                 if not reader.done():
                                     reader.cancel()
+                        if summaries:
+                            await call('record_agent_summary', {**ids, 'text': summaries[-1]})
                         current = await call('get_observation')
                         if current.get('state') == 'waiting_for_agent' and all(current.get(k) == v for k, v in ids.items()):
                             result = await call('finish_turn', {**ids, 'discard_orders': True})

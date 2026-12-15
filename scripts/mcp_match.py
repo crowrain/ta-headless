@@ -6,8 +6,10 @@ import copy
 import hmac
 import functools
 import json
+import os
 import re
 import signal
+import socketserver
 from pathlib import Path
 import sys
 import threading
@@ -35,6 +37,8 @@ class MatchRuntime:
         self.previous = None
         self.previous_turn = None
         self.previous_actions = []
+        self.instructions = []
+        self.timeline = deque(maxlen=200)
         self.failure = ''
         output = args.output_dir.expanduser()
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -75,6 +79,9 @@ class MatchRuntime:
                                  'last_result': copy.deepcopy(obs.get('last_result')),
                                  'last_result_explained': copy.deepcopy(obs.get('last_result_explained')),
                                  'source': 'arena_aggregate'})
+            self._timeline('arena_result', current, result=copy.deepcopy(obs.get('last_result_explained')))
+        self._timeline('observation', current, metal=copy.deepcopy(obs.get('metal')),
+                       energy=copy.deepcopy(obs.get('energy')), visible_contacts=len([c for c in obs.get('enemies', []) if c.get('visible')]))
         self.previous = copy.deepcopy(obs)
 
     def _send_locked(self, current, error=''):
@@ -89,6 +96,7 @@ class MatchRuntime:
         self.run_log.flush()
         self.previous_turn = current['turn_id']
         self.previous_actions = copy.deepcopy(sent['actions']['commands'])
+        self._timeline('orders_sent', current, commands=copy.deepcopy(self.previous_actions), error=error)
         self.ready.set()
         return sent
 
@@ -165,7 +173,105 @@ class MatchRuntime:
             self.journal.write('memory_update', match_id=match_id, turn_id=turn_id,
                                observation_id=observation_id, tick=current['tick'],
                                version=result['version'], changes=changes)
+            self._timeline('memory_update', current, version=result['version'], changes=copy.deepcopy(changes))
             return self.memory.read(current)
+
+    def _timeline(self, kind, current=None, **data):
+        current = current or {}
+        self.timeline.append({'type': kind, 'time': time.time(), 'turn_id': current.get('turn_id'),
+                              'tick': current.get('tick'), **data})
+
+    def control_status(self):
+        with self.lock:
+            current = self.current or {}
+            obs = current.get('observation', {})
+            unit_fields = ('id', 'generation', 'type', 'name', 'x', 'z', 'hp', 'max_hp', 'built', 'order', 'queue', 'roles')
+            return {'match_id': self.manager.match_id, 'state': self.manager.state,
+                    'turn_id': current.get('turn_id'), 'observation_id': current.get('observation_id'),
+                    'tick': current.get('tick'), 'metal': obs.get('metal'), 'energy': obs.get('energy'),
+                    'units': [{k: u[k] for k in unit_fields if k in u} for u in obs.get('units', [])],
+                    'contacts': copy.deepcopy(obs.get('enemies', [])),
+                    'memory': self.memory.read(current if self.manager.state == 'waiting_for_agent' else None),
+                    'instructions': copy.deepcopy(self.instructions[-30:]),
+                    'timeline': copy.deepcopy(list(self.timeline)[-60:]), 'error': self.failure}
+
+    def add_instruction(self, text):
+        with self.lock:
+            if self.manager.state in ('completed', 'failed', 'stopped') or self.closed:
+                raise ValueError('match is not active')
+            if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+                raise ValueError('instruction must contain 1–2000 characters')
+            if sum(item['status'] == 'pending' for item in self.instructions) >= 20:
+                raise ValueError('too many pending instructions')
+            entry = {'id': uuid.uuid4().hex, 'text': text.strip(), 'status': 'pending',
+                     'after_turn': self.manager.turn_id, 'created_at': time.time()}
+            self.instructions.append(entry)
+            self.journal.write('operator_instruction', match_id=self.manager.match_id, **entry)
+            self._timeline('operator_instruction', self.current, instruction=copy.deepcopy(entry))
+            return copy.deepcopy(entry)
+
+    def take_instructions(self, match_id, turn_id, observation_id):
+        with self.lock:
+            current = self._turn(match_id, turn_id, observation_id)
+            items = []
+            for entry in self.instructions:
+                if entry['status'] == 'pending' and entry['after_turn'] < turn_id:
+                    entry.update(status='claimed', claimed_turn=turn_id, claimed_at=time.time())
+                    self.journal.write('operator_instruction_claimed', match_id=match_id, turn_id=turn_id,
+                                       instruction_id=entry['id'])
+                if entry.get('claimed_turn') == turn_id:
+                    items.append(copy.deepcopy(entry))
+            return {'instructions': items}
+
+    def acknowledge_instructions(self, match_id, turn_id, instruction_ids):
+        with self.lock:
+            if match_id != self.manager.match_id or type(turn_id) is not int or not isinstance(instruction_ids, list):
+                raise ValueError('invalid match or instruction ids')
+            for entry in self.instructions:
+                if entry['id'] in instruction_ids and entry.get('claimed_turn') == turn_id and entry['status'] == 'claimed':
+                    entry.update(status='delivered', delivered_turn=turn_id, delivered_at=time.time())
+                    self.journal.write('operator_instruction_delivered', match_id=match_id, turn_id=turn_id,
+                                       instruction_id=entry['id'], text=entry['text'])
+                    self._timeline('instruction_delivered', {'turn_id': turn_id}, instruction_id=entry['id'], text=entry['text'])
+            return {'ok': True}
+
+    def agent_summary(self, match_id, turn_id, observation_id, text):
+        with self.lock:
+            if match_id != self.manager.match_id or type(turn_id) is not int or not 1 <= turn_id <= self.manager.turn_id:
+                raise ValueError('invalid match or turn')
+            if not isinstance(text, str) or not text.strip() or len(text) > 12000:
+                raise ValueError('invalid summary')
+            item = {'turn_id': turn_id, 'observation_id': observation_id, 'text': text.strip()}
+            self.journal.write('agent_summary', match_id=match_id, **item)
+            self._timeline('agent_summary', {'turn_id': turn_id}, text=item['text'])
+            return {'recorded': True}
+
+    def manual_orders(self, match_id, turn_id, observation_id, commands):
+        with self.lock:
+            current = self._turn(match_id, turn_id, observation_id)
+            if not isinstance(commands, list) or not 1 <= len(commands) <= 8:
+                raise ValueError('commands must contain 1–8 orders')
+            normalized, decisions = OrderValidator.validate(current['observation'], {'commands': commands})
+            if any(not item['accepted'] for item in decisions):
+                self.journal.write('operator_orders_rejected', match_id=match_id, turn_id=turn_id,
+                                   observation_id=observation_id, proposed=commands, decisions=decisions)
+                self._timeline('operator_orders_rejected', current, commands=commands, decisions=decisions)
+                return {'accepted': False, 'decisions': decisions}
+            discarded = copy.deepcopy(self.pending)
+            self.pending = normalized['commands']
+            self.journal.write('operator_orders_override', match_id=match_id, turn_id=turn_id,
+                               observation_id=observation_id, proposed=commands, discarded_agent_orders=discarded)
+            self._timeline('operator_orders_override', current, commands=commands, discarded_agent_orders=discarded)
+            self.event_detector.sequence += 1
+            event = {'seq': self.event_detector.sequence, 'match_id': match_id, 'turn_id': turn_id,
+                     'observation_id': observation_id, 'tick': current['tick'], 'previous_observation_tick': None,
+                     'type': 'operator_orders_override', 'source': 'operator', 'status': 'operator_requested',
+                     'details': {'commands': copy.deepcopy(normalized['commands']),
+                                 'discarded_agent_orders': discarded,
+                                 'note': 'Operator requested this replacement; inspect orders_sent and the next aggregate result.'}}
+            self.events.append(event)
+            self.journal.write('game_event', data=event)
+            return {'accepted': True, 'result': self._send_locked(current, error='operator override')}
 
     def submit(self, match_id, turn_id, observation_id, request_id, commands):
         with self.lock:
@@ -233,6 +339,7 @@ def main():
     parser.add_argument('--transport', choices=('stdio', 'streamable-http'), default='stdio')
     parser.add_argument('--http-port', type=int, default=18792)
     parser.add_argument('--token-file', type=Path, help='private bearer-token file; required for HTTP')
+    parser.add_argument('--control-socket', type=Path, help='private local control socket for the command center')
     parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
     parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
     parser.add_argument('--map', default='The Pass')
@@ -320,6 +427,24 @@ def main():
     def read_match_memory() -> dict:
         """Read bounded commander memory and timestamped observation-derived contact history."""
         return get_runtime().read_memory()
+
+    @mcp.tool()
+    @journal_tool
+    def take_operator_instructions(match_id: str, turn_id: int, observation_id: str) -> dict:
+        """Return operator instructions delivered to the current turn; repeated reads return the same entries."""
+        return get_runtime().take_instructions(match_id, turn_id, observation_id)
+
+    @mcp.tool()
+    @journal_tool
+    def acknowledge_operator_instructions(match_id: str, turn_id: int, instruction_ids: list[str]) -> dict:
+        """Record that the coordinator sent these claimed operator instructions to DSH."""
+        return get_runtime().acknowledge_instructions(match_id, turn_id, instruction_ids)
+
+    @mcp.tool()
+    @journal_tool
+    def record_agent_summary(match_id: str, turn_id: int, observation_id: str, text: str) -> dict:
+        """Record the commander's public turn summary for the operator; it remains an unverified model statement."""
+        return get_runtime().agent_summary(match_id, turn_id, observation_id, text)
 
     @mcp.tool()
     @journal_tool
@@ -430,7 +555,39 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
+    control_server = None
     try:
+        if args.control_socket:
+            class ControlHandler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    try:
+                        line = self.rfile.readline(32769)
+                        if not line.endswith(b'\n') or len(line) > 32768:
+                            raise ValueError('invalid request size')
+                        request = json.loads(line)
+                        if not isinstance(request, dict):
+                            raise ValueError('invalid request')
+                        operation = request.get('operation')
+                        bridge = get_runtime()
+                        if operation == 'status':
+                            result = bridge.control_status()
+                        elif operation == 'instruction':
+                            result = bridge.add_instruction(request.get('text'))
+                        elif operation == 'orders':
+                            result = bridge.manual_orders(request.get('match_id'), request.get('turn_id'),
+                                                          request.get('observation_id'), request.get('commands'))
+                        else:
+                            raise ValueError('unknown control operation')
+                        response = {'ok': True, 'result': result}
+                    except (ValueError, TypeError, KeyError) as exc:
+                        response = {'ok': False, 'error': str(exc)}
+                    self.wfile.write((json.dumps(response, ensure_ascii=False) + '\n').encode())
+            class ControlServer(socketserver.ThreadingUnixStreamServer):
+                daemon_threads = True
+            # The parent directory is created privately by the launcher; never unlink an existing socket.
+            control_server = ControlServer(str(args.control_socket), ControlHandler)
+            os.chmod(args.control_socket, 0o600)
+            threading.Thread(target=control_server.serve_forever, daemon=True).start()
         if args.transport == 'stdio':
             mcp.run(transport='stdio')
         else:
@@ -451,6 +608,10 @@ def main():
 
             uvicorn.run(authenticated, host='127.0.0.1', port=args.http_port, log_level='warning')
     finally:
+        if control_server is not None:
+            control_server.shutdown()
+            control_server.server_close()
+            args.control_socket.unlink(missing_ok=True)
         if runtime is not None:
             runtime.close()
 

@@ -24,6 +24,7 @@ for name in ('seed', 'ticks', 'interval', 'trace-every'):
     parser.add_argument('--' + name, required=True, type=int)
 parser.add_argument('--unlimited', action='store_true')
 parser.add_argument('--live', action='store_true')
+parser.add_argument('--control-socket', required=True)
 args = parser.parse_args()
 if args.ssh_target.startswith('-') or not all(re.fullmatch(r'[A-Za-z0-9._/-]+', x) for x in (args.provider, args.model)):
     parser.error('invalid SSH target, provider or model')
@@ -61,6 +62,7 @@ try:
         token_path = Path(tmp) / 'token'
         token_path.write_text(token, encoding='ascii'); token_path.chmod(0o600)
         cmd = [args.mcp_python, str(base/'scripts/mcp_match.py'), '--transport', 'streamable-http', '--http-port', '18792', '--token-file', str(token_path), '--turn-timeout', '300']
+        cmd += ['--control-socket', args.control_socket]
         for field in ('root','output_dir','map','seed','ticks','interval','trace_every','level','opponent','opponent_persona'):
             cmd += ['--' + field.replace('_','-'), str(getattr(args, field))]
         if args.unlimited: cmd.append('--unlimited')

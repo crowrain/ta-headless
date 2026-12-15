@@ -10,8 +10,11 @@ import json
 from pathlib import Path
 import re
 import secrets
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
@@ -61,14 +64,16 @@ defaults.update({'map':'The Pass','seed':1234,'ticks':18000,'interval':900,'trac
 lock = threading.Lock()
 state = {'status':'idle','lines':deque(maxlen=400),'exit_code':None,'files':{},'pid':None,'stop_requested':False}
 process = None
+control_directory = None
 preview_cache = {}
 live_frames = deque(maxlen=2000)
 live_generation = 0
 
 
 def run_job(cmd):
-    global process
+    global process, control_directory
     found = {}
+    journal = None
     try:
         for line in process.stdout:
             if line.startswith('TA_FRAME '):
@@ -87,7 +92,21 @@ def run_job(cmd):
             match = re.search(r'Experiment log: (\S+) VM report: (\S+) VM trace: (\S+)', line)
             if match:
                 found = dict(zip(('log','report','trace'), map(Path, match.groups())))
+            match = re.match(r'Match journal: ([^;\s]+)', line)
+            if match:
+                candidate = Path(match.group(1)).resolve()
+                if candidate.parent == output_dir and re.fullmatch(r'match-[A-Za-z0-9-]+\.jsonl', candidate.name):
+                    journal = candidate
         code = process.wait()
+        if journal is not None and journal.is_file():
+            suffix = journal.name.removeprefix('match-').removesuffix('.jsonl')
+            target = output_dir / ('view-log-' + suffix + '.html')
+            result = subprocess.run([sys.executable, str(BASE/'scripts/decision_report.py'), str(journal),
+                                     '--output', str(target)], capture_output=True, text=True)
+            if result.returncode == 0:
+                with lock: state['files']['log_html'] = target.name
+            else:
+                with lock: state['lines'].append('Ошибка подготовки журнала: ' + result.stderr[:1000])
         if code == 0 and all(p.exists() for p in found.values()) and len(found) == 3:
             suffix = found['report'].name.removeprefix('report-').removesuffix('.json')
             for key, script, command in [
@@ -100,10 +119,16 @@ def run_job(cmd):
                 else:
                     with lock: state['lines'].append(f'Ошибка подготовки {key}: {result.stderr[:1000]}')
         with lock:
+            if control_directory is not None:
+                shutil.rmtree(control_directory, ignore_errors=True)
+                control_directory = None
             state['exit_code'] = code
             state['status'] = 'stopped' if state.get('stop_requested') else 'completed' if code == 0 else 'failed'
     except Exception as exc:
         with lock:
+            if control_directory is not None:
+                shutil.rmtree(control_directory, ignore_errors=True)
+                control_directory = None
             state['status'] = 'failed'
             state['lines'].append('Ошибка: ' + str(exc))
 
@@ -137,6 +162,26 @@ def build_command(data):
     for k,v in values.items():
         if v != '': cmd.extend(['--'+k.replace('_','-'), str(v)])
     return cmd
+
+
+def control_request(payload):
+    with lock:
+        directory = control_directory
+        active = state['status'] == 'running'
+    if not directory or not active:
+        raise ValueError('Управление доступно только во время партии DSH + MCP')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(4)
+        connection.connect(str(Path(directory) / 'control.sock'))
+        connection.sendall((json.dumps(payload, ensure_ascii=False) + '\n').encode())
+        with connection.makefile('rb') as stream:
+            line = stream.readline(2_000_001)
+    if not line.endswith(b'\n') or len(line) > 2_000_000:
+        raise ValueError('Некорректный ответ игрового моста')
+    response = json.loads(line)
+    if not response.get('ok'):
+        raise ValueError(response.get('error', 'Ошибка игрового моста'))
+    return response['result']
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -199,6 +244,15 @@ class Handler(BaseHTTPRequestHandler):
                                    'live_generation':live_generation}
             snapshot['defaults'] = defaults
             return self.respond(200,snapshot)
+        if path == '/api/control':
+            try: return self.respond(200, control_request({'operation':'status'}))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return self.respond(409, {'error': str(exc)})
+        if path == '/api/journals':
+            paths = [p for p in output_dir.glob('view-log-*.html')
+                     if p.is_file() and re.fullmatch(r'view-log-[A-Za-z0-9-]+\.html', p.name)]
+            paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return self.respond(200, {'journals': [p.name for p in paths[:50]]})
         if path == '/api/live':
             query = parse_qs(urlparse(self.path).query)
             try:
@@ -215,15 +269,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200,{'generation':current,'frames':frames,'latest':latest,'battle':battle})
         if path.startswith('/files/'):
             name = path.removeprefix('/files/')
-            if not re.fullmatch(r'view-(?:map|report)-[A-Za-z0-9-]+\.html',name): return self.respond(404,{'error':'Not found'})
+            if not re.fullmatch(r'view-(?:map|report|log)-[A-Za-z0-9-]+\.html',name): return self.respond(404,{'error':'Not found'})
             target = output_dir/name
             if target.is_file(): return self.respond(200,target.read_bytes(),'text/html; charset=utf-8')
         return self.respond(404,{'error':'Not found'})
     def do_POST(self):
-        global process, live_generation
+        global process, live_generation, control_directory
         if not self.valid_host() or self.headers.get('Origin') != 'http://' + self.headers.get('Host',''):
             return self.respond(403,{'error':'Forbidden'})
-        if self.path not in ('/api/login','/api/start','/api/stop'): return self.respond(404,{'error':'Not found'})
+        if self.path not in ('/api/login','/api/start','/api/stop','/api/instruction','/api/orders'): return self.respond(404,{'error':'Not found'})
         try:
             length = int(self.headers.get('Content-Length','0'))
             if length <= 0 or length > 16384: raise ValueError('Некорректный размер запроса')
@@ -245,6 +299,11 @@ class Handler(BaseHTTPRequestHandler):
                     sessions.add(session)
                 return self.respond(200,{'ok':True},headers={'Set-Cookie': f'ta_session={session}; HttpOnly; SameSite=Strict; Path=/'})
             if not self.authenticated(): return self.respond(401,{'error':'Требуется ключ доступа'})
+            if self.path == '/api/instruction':
+                return self.respond(200, control_request({'operation':'instruction', 'text':data.get('text')}))
+            if self.path == '/api/orders':
+                return self.respond(200, control_request({'operation':'orders', 'match_id':data.get('match_id'),
+                    'turn_id':data.get('turn_id'), 'observation_id':data.get('observation_id'), 'commands':data.get('commands')}))
             if self.path == '/api/stop':
                 with lock:
                     if state['status'] != 'running' or process is None or process.poll() is not None:
@@ -257,7 +316,16 @@ class Handler(BaseHTTPRequestHandler):
             cmd = build_command(data)
             with lock:
                 if state['status'] in ('running','stopping'): return self.respond(409,{'error':'Партия уже запущена'})
-                process = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+                if data.get('controller', 'mcp') == 'mcp':
+                    control_directory = tempfile.mkdtemp(prefix='ta-control-')
+                    cmd.extend(['--control-socket', str(Path(control_directory) / 'control.sock')])
+                try:
+                    process = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+                except OSError:
+                    if control_directory is not None:
+                        shutil.rmtree(control_directory, ignore_errors=True)
+                        control_directory = None
+                    raise
                 live_generation += 1
                 live_frames.clear()
                 state.update(status='running',lines=deque(maxlen=400),exit_code=None,files={},pid=process.pid,stop_requested=False,
