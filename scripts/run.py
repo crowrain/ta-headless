@@ -2,13 +2,15 @@
 """Run an interactive Nanolathe arena match through DSH over SSH."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
+
+from match_service import ArenaProcess, LivePublisher, MatchJournal, MatchManager
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--map', default='Great Divide')
@@ -42,6 +44,7 @@ stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + str(os.getpid())
 log_path = directory / ('run-' + stamp + '.jsonl')
 report_path = directory / ('report-' + stamp + '.json')
 trace_path = directory / ('trace-' + stamp + '.json')
+service_log_path = directory / ('match-' + stamp + '.jsonl')
 arena = args.arena.expanduser()
 root = args.root.expanduser()
 game_cmd = [str(arena), 'match', '-root', str(root), '-map', args.map,
@@ -64,30 +67,37 @@ prompt = '''You are a Total Annihilation AI commander. Return ONLY JSON, without
 
 print('Experiment log:', log_path, 'VM report:', report_path,
       'VM trace:', trace_path, flush=True)
-game_env = os.environ.copy()
-if args.live:
-    game_env['TA_LIVE_FRAMES'] = '1'
-else:
-    game_env.pop('TA_LIVE_FRAMES', None)
-game = subprocess.Popen(game_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        text=True, bufsize=1, env=game_env)
-assert game.stdin is not None and game.stdout is not None
+print('Match journal:', service_log_path, flush=True)
+def stop_on_sigterm(signum, frame):
+    raise KeyboardInterrupt
+
+signal.signal(signal.SIGTERM, stop_on_sigterm)
+journal = MatchJournal(service_log_path)
+game = None
+manager = None
+finalized = False
 try:
-    with log_path.open('w') as log:
-        for line in game.stdout:
+    game = ArenaProcess(game_cmd, live=args.live)
+    manager = MatchManager(game, journal)
+    publisher = LivePublisher()
+    with log_path.open('w', encoding='utf-8') as log:
+        for line in game.lines():
             if not line.startswith('TA_OBS '):
-                print(line, end='', flush=True)
+                publisher.publish(line)
                 continue
             obs = json.loads(line[len('TA_OBS '):])
+            current = manager.observe(obs)
             if obs['tick'] >= args.ticks:
                 # The arena stops at this tick, before any new batch can apply.
+                sent = manager.submit(manager.match_id, current['turn_id'],
+                                      current['observation_id'], {'commands': []})
                 log.write(json.dumps({'tick': obs['tick'], 'observation': obs,
-                                      'actions': {'commands': []}, 'seconds': 0,
-                                      'error': '', 'terminal_observation': True},
+                                      'actions': sent['actions'], 'seconds': 0,
+                                      'error': '', 'terminal_observation': True,
+                                      'match_id': manager.match_id, 'turn_id': current['turn_id'],
+                                      'observation_id': current['observation_id']},
                                      ensure_ascii=False) + '\n')
                 log.flush()
-                game.stdin.write('TA_ACT {"commands":[]}\n')
-                game.stdin.flush()
                 continue
             start = time.monotonic()
             error = ''
@@ -109,17 +119,33 @@ try:
                     result = parsed
             except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
                 error = str(exc)
+            sent = manager.submit(manager.match_id, current['turn_id'],
+                                  current['observation_id'], result, error=error)
             record = {'tick': obs['tick'], 'observation': obs, 'model_response': raw,
-                      'actions': result, 'seconds': round(time.monotonic() - start, 2),
-                      'error': error}
+                      'actions': sent['actions'], 'seconds': round(time.monotonic() - start, 2),
+                      'error': error, 'match_id': manager.match_id, 'turn_id': current['turn_id'],
+                      'observation_id': current['observation_id']}
             log.write(json.dumps(record, ensure_ascii=False) + '\n')
             log.flush()
             print('tick', obs['tick'], 'seconds', record['seconds'], 'actions',
-                  json.dumps(result, ensure_ascii=False), 'error', error, flush=True)
-            game.stdin.write('TA_ACT ' + json.dumps(result, separators=(',', ':')) + '\n')
-            game.stdin.flush()
+                  json.dumps(sent['actions'], ensure_ascii=False), 'error', error, flush=True)
+    exit_code = game.process.wait()
+    manager.finish('completed' if exit_code == 0 else 'failed', exit_code=exit_code)
+    finalized = True
+except KeyboardInterrupt:
+    if manager and not finalized:
+        manager.finish('stopped', error='interrupted')
+        finalized = True
+    raise
+except Exception as exc:
+    if manager and not finalized:
+        manager.finish('failed', error=str(exc))
+        finalized = True
+    else:
+        journal.write('error', error=str(exc))
+    raise
 finally:
-    if game.poll() is None:
-        game.terminate()
-    game.wait()
-sys.exit(game.returncode)
+    if game is not None:
+        game.close()
+    journal.close()
+sys.exit(exit_code)
