@@ -13,7 +13,9 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 PROMPT = '''You command one turn of a Total Annihilation match. Use only mcp__ta__ tools.
-Call get_observation and read_match_memory at the start of every turn. Use the exact
+Call get_observation, read_match_memory, and get_recent_events at the start of every turn.
+Event status identifies observed changes, visibility changes, aggregate results or heuristics;
+model hypotheses are not verified observations. Use the exact
 match_id, turn_id, observation_id in all calls. Memory contact_history records past
 observations; only the current observation establishes visibility for attack.
 Choose at most one action per completed own unit, using exact build_options and current

@@ -15,6 +15,7 @@ import uuid
 
 from match_service import ArenaProcess, MatchJournal, MatchManager, OrderValidator
 from match_memory import MatchMemory
+from match_events import ObservationEvents
 
 
 class MatchRuntime:
@@ -27,6 +28,7 @@ class MatchRuntime:
         self.pending = []
         self.submissions = {}
         self.events = deque(maxlen=1000)
+        self.event_detector = ObservationEvents()
         self.results = deque(maxlen=1000)
         self.previous = None
         self.previous_turn = None
@@ -60,20 +62,13 @@ class MatchRuntime:
 
     def _record_events(self, current):
         obs = current['observation']
-        tick = current['tick']
-        if self.previous is not None:
-            for field, label in (('units', 'own_unit'), ('enemies', 'contact')):
-                before = {item['id'] for item in self.previous.get(field, [])}
-                after = {item['id'] for item in obs.get(field, [])}
-                for kind, ids in (('appeared', after - before), ('disappeared', before - after)):
-                    for unit_id in sorted(ids):
-                        self.events.append({'tick': tick, 'turn_id': current['turn_id'],
-                                            'type': f'{label}_{kind}', 'id': unit_id,
-                                            'source': 'observation_difference'})
-            if self.previous_turn is not None:
-                self.results.append({'turn_id': self.previous_turn, 'observed_at_tick': tick,
-                                     'last_result': copy.deepcopy(obs.get('last_result')),
-                                     'source': 'arena_aggregate'})
+        for event in self.event_detector.observe(current, self.previous_turn):
+            self.events.append(event)
+            self.journal.write('game_event', data=event)
+        if self.previous is not None and self.previous_turn is not None:
+            self.results.append({'turn_id': self.previous_turn, 'observed_at_tick': current['tick'],
+                                 'last_result': copy.deepcopy(obs.get('last_result')),
+                                 'source': 'arena_aggregate'})
         self.previous = copy.deepcopy(obs)
 
     def _send_locked(self, current, error=''):
@@ -192,6 +187,10 @@ class MatchRuntime:
             self.pending = normalized['commands']
             self.submissions[request_id] = (copy.deepcopy(commands), copy.deepcopy(result))
             self.journal.write('submission', **result, proposed=commands)
+            rejection = self.event_detector.bridge_rejections(current, new_decisions)
+            if rejection:
+                self.events.append(rejection)
+                self.journal.write('game_event', data=rejection)
             return result
 
     def finish_turn(self, match_id, turn_id, observation_id, discard_orders=False):
@@ -357,12 +356,24 @@ def main():
 
     @mcp.tool()
     @journal_tool
-    def get_recent_events(limit: int = 20) -> dict:
-        """Return changes inferred from player observations, not omniscient arena events."""
-        if not 1 <= limit <= 100:
-            raise ValueError('limit must be between 1 and 100')
-        with get_runtime().lock:
-            return {'events': copy.deepcopy(list(get_runtime().events)[-limit:])}
+    def get_recent_events(limit: int = 20, since_turn_id: int = 0, after_seq: int | None = None,
+                          include_hypotheses: bool = False) -> dict:
+        """Return player events; since_turn_id is inclusive. Use after_seq to page forward. Hypotheses are separate."""
+        if not 1 <= limit <= 100 or since_turn_id < 0 or (after_seq is not None and after_seq < 0):
+            raise ValueError('limit must be 1–100; since_turn_id and after_seq must be nonnegative')
+        runtime = get_runtime()
+        with runtime.lock:
+            available = list(runtime.events)
+            selected = [event for event in available if event['turn_id'] >= since_turn_id and (after_seq is None or event['seq'] > after_seq)]
+            page = selected[:limit] if after_seq is not None else selected[-limit:]
+            result = {'match_id': runtime.manager.match_id,
+                      'events': copy.deepcopy(page),
+                      'oldest_retained_seq': available[0]['seq'] if available else None,
+                      'truncated_by_limit': len(selected) > limit,
+                      'history_may_be_truncated': bool(available and available[0]['seq'] > 1)}
+            if include_hypotheses:
+                result['hypotheses'] = runtime.memory.read(None)['enemy_hypotheses']
+            return result
 
     @mcp.tool()
     @journal_tool
