@@ -1,0 +1,43 @@
+--- a/internal/headless/arena.go
++++ b/internal/headless/arena.go
+@@ -1,9 +1,11 @@
+ package headless
+ 
+ import (
++	"encoding/json"
+ 	"fmt"
+ 	"hash/fnv"
+ 	"io"
++	"os"
+ 	"runtime"
+ 	"runtime/metrics"
+ 	"sort"
+@@ -1219,6 +1221,7 @@
+ 			trace.Labels = append(trace.Labels, p.Label)
+ 		}
+ 	}
++	liveFrames := os.Getenv("TA_LIVE_FRAMES") == "1"
+ 	var tickDur, aiTick []int32
+ 	var gc0 gcRead
+ 	gc0.read()
+@@ -1289,7 +1292,19 @@
+ 		}
+ 		if trace != nil && tick%req.TraceEvery == 0 {
+ 			walk = sess.Units.AppendLiveSliced(walk[:0])
+-			trace.Frames = append(trace.Frames, traceFrame(walk, table, n, tick))
++			frame := traceFrame(walk, table, n, tick)
++			trace.Frames = append(trace.Frames, frame)
++			if liveFrames {
++				payload := struct {
++					Map string `json:"map"`
++					WorldW int32 `json:"world_w"`
++					WorldH int32 `json:"world_h"`
++					Frame ArenaFrame `json:"frame"`
++				}{req.Map, trace.WorldW, trace.WorldH, frame}
++				if data, err := json.Marshal(payload); err == nil {
++					fmt.Printf("TA_FRAME %s\n", data)
++				}
++			}
+ 		}
+ 		if trace != nil && req.ExplainEvery > 0 && tick%req.ExplainEvery == 0 {
+ 			for i, h := range hosts {

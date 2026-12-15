@@ -16,6 +16,7 @@ parser.add_argument('--seed', type=int, default=1234)
 parser.add_argument('--ticks', type=int, default=2700)
 parser.add_argument('--interval', type=int, default=300)
 parser.add_argument('--trace-every', type=int, default=300, help='map snapshot interval in game ticks (30 ticks = 1 second)')
+parser.add_argument('--live', action='store_true', help='stream trace frames to stdout')
 parser.add_argument('--level', choices=('easy', 'medium', 'hard'), default='hard', help='battle difficulty for retail planner')
 parser.add_argument('--opponent', choices=('retail', 'scripted', 'utility', 'tactics', 'util+tac'), default='retail', help='opponent brain')
 parser.add_argument('--opponent-persona', choices=('easy', 'medium', 'hard', 'max'), default='hard', help='persona for non-retail opponents; ignored by retail')
@@ -63,8 +64,13 @@ prompt = '''You are a Total Annihilation AI commander. Return ONLY JSON, without
 
 print('Experiment log:', log_path, 'VM report:', report_path,
       'VM trace:', trace_path, flush=True)
+game_env = os.environ.copy()
+if args.live:
+    game_env['TA_LIVE_FRAMES'] = '1'
+else:
+    game_env.pop('TA_LIVE_FRAMES', None)
 game = subprocess.Popen(game_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        text=True, bufsize=1)
+                        text=True, bufsize=1, env=game_env)
 assert game.stdin is not None and game.stdout is not None
 try:
     with log_path.open('w') as log:

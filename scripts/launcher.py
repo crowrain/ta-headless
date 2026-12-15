@@ -2,19 +2,27 @@
 """Local web interface for one headless match at a time."""
 import argparse
 from collections import deque
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+import ipaddress
 import json
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import threading
-from urllib.parse import urlparse
+import time
+from urllib.parse import parse_qs, urlparse
 
 BASE = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--port', type=int, default=8765)
+parser.add_argument('--listen', default='127.0.0.1', help='specific IPv4 address to listen on')
+parser.add_argument('--token-file', type=Path, help='file containing a long random access key')
 parser.add_argument('--root', default=str(Path.home() / 'TotalAnnihilation'))
+parser.add_argument('--map-tool', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena-maps')
 parser.add_argument('--output-dir', default=str(Path.home() / 'ta-llm-experiments'))
 parser.add_argument('--ssh-target', default='')
 parser.add_argument('--ssh-key', default='')
@@ -22,6 +30,24 @@ parser.add_argument('--dsh-path', default='dsh')
 parser.add_argument('--provider', default='')
 parser.add_argument('--model', default='')
 args = parser.parse_args()
+try:
+    listen_ip = ipaddress.IPv4Address(args.listen)
+except ipaddress.AddressValueError:
+    parser.error('--listen must be a specific IPv4 address')
+if listen_ip.is_unspecified or listen_ip.is_multicast:
+    parser.error('--listen must be a specific unicast IPv4 address')
+if not listen_ip.is_loopback and args.token_file is None:
+    parser.error('--token-file is required when listening on the network')
+access_key = None
+if args.token_file is not None:
+    token_file = args.token_file.expanduser()
+    if token_file.stat().st_mode & 0o077:
+        parser.error('token file must not be accessible to group or others (chmod 600)')
+    access_key = token_file.read_text(encoding='utf-8').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', access_key):
+        parser.error('token file must contain a random 32–128 character URL-safe key')
+sessions = set()
+login_attempts = {}
 output_dir = Path(args.output_dir).expanduser().resolve()
 output_dir.mkdir(parents=True, exist_ok=True)
 defaults = {k: getattr(args, k) for k in ('root','ssh_target','ssh_key','dsh_path','provider','model')}
@@ -30,6 +56,9 @@ defaults.update({'map':'The Pass','seed':1234,'ticks':18000,'interval':900,'trac
 lock = threading.Lock()
 state = {'status':'idle','lines':deque(maxlen=400),'exit_code':None,'files':{},'pid':None}
 process = None
+preview_cache = {}
+live_frames = deque(maxlen=2000)
+live_generation = 0
 
 
 def run_job(cmd):
@@ -37,6 +66,17 @@ def run_job(cmd):
     found = {}
     try:
         for line in process.stdout:
+            if line.startswith('TA_FRAME '):
+                try:
+                    frame = json.loads(line[len('TA_FRAME '):])
+                    if not isinstance(frame, dict) or not isinstance(frame.get('frame'), dict):
+                        raise ValueError('invalid frame')
+                    with lock:
+                        sequence = live_frames[-1]['seq'] + 1 if live_frames else 1
+                        live_frames.append({'seq': sequence, 'received': time.time(), 'data': frame})
+                except (ValueError, json.JSONDecodeError):
+                    with lock: state['lines'].append('Некорректный снимок карты от арены')
+                continue
             with lock:
                 state['lines'].append(line.rstrip())
             match = re.search(r'Experiment log: (\S+) VM report: (\S+) VM trace: (\S+)', line)
@@ -80,31 +120,86 @@ def build_command(data):
     for key, choices in {'level':('easy','medium','hard'), 'opponent':('retail','scripted','utility','tactics','util+tac'), 'opponent_persona':('easy','medium','hard','max')}.items():
         if data.get(key) not in choices: raise ValueError(f'Некорректное поле: {key}')
         values[key] = data[key]
-    cmd = [sys.executable, str(BASE/'scripts/run.py'), '--output-dir', str(output_dir)]
+    cmd = [sys.executable, str(BASE/'scripts/run.py'), '--live', '--output-dir', str(output_dir)]
     for k,v in values.items():
         if v != '': cmd.extend(['--'+k.replace('_','-'), str(v)])
     return cmd
 
 
 class Handler(BaseHTTPRequestHandler):
-    def respond(self, code, payload, content_type='application/json; charset=utf-8'):
+    def respond(self, code, payload, content_type='application/json; charset=utf-8', headers=None):
         if isinstance(payload, (dict,list)): payload = json.dumps(payload,ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type',content_type)
         self.send_header('Content-Length',str(len(payload)))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
+        for key, value in (headers or {}).items(): self.send_header(key, value)
         self.end_headers(); self.wfile.write(payload)
     def valid_host(self):
-        return self.headers.get('Host','') in (f'127.0.0.1:{args.port}',f'localhost:{args.port}')
+        allowed = {f'{args.listen}:{args.port}'}
+        if listen_ip.is_loopback: allowed.add(f'localhost:{args.port}')
+        return self.headers.get('Host','') in allowed
+    def authenticated(self):
+        if access_key is None: return True
+        cookie = SimpleCookie()
+        try: cookie.load(self.headers.get('Cookie',''))
+        except Exception: return False
+        value = cookie.get('ta_session')
+        with lock: return bool(value and value.value in sessions)
     def do_GET(self):
         if not self.valid_host(): return self.respond(403,{'error':'Forbidden'})
         path = urlparse(self.path).path
         if path == '/': return self.respond(200,(BASE/'ui/index.html').read_bytes(),'text/html; charset=utf-8')
+        if not self.authenticated(): return self.respond(401,{'error':'Требуется ключ доступа'})
+        if path in ('/api/maps', '/api/map-preview'):
+            query = parse_qs(urlparse(self.path).query)
+            root = query.get('root', [args.root])[0]
+            name = query.get('map', [''])[0]
+            if not root or len(root) > 500 or '\x00' in root or len(name) > 300 or '\x00' in name:
+                return self.respond(400,{'error':'Некорректный путь к игре или название карты'})
+            if path == '/api/map-preview' and not name:
+                return self.respond(400,{'error':'Не указана карта'})
+            cache_key = (root, name)
+            if name:
+                with lock: cached = preview_cache.get(cache_key)
+                if cached is not None: return self.respond(200,cached,'image/png')
+            cmd = [str(args.map_tool.expanduser()), '-root', str(Path(root).expanduser())]
+            if name: cmd += ['-map', name]
+            try:
+                result = subprocess.run(cmd, capture_output=True, timeout=30)
+                if result.returncode:
+                    return self.respond(422,{'error':result.stderr.decode('utf-8','replace')[:500] or 'Не удалось прочитать карту'})
+                if name:
+                    if not result.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+                        return self.respond(500,{'error':'Некорректная миниатюра'})
+                    with lock:
+                        if len(preview_cache) >= 100: preview_cache.clear()
+                        preview_cache[cache_key] = result.stdout
+                    return self.respond(200,result.stdout,'image/png')
+                maps = json.loads(result.stdout)
+                return self.respond(200,{'maps':maps})
+            except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                return self.respond(500,{'error':f'Не удалось загрузить каталог карт: {exc}'})
         if path == '/api/state':
-            with lock: snapshot = {**state,'lines':list(state['lines']),'files':dict(state['files'])}
+            with lock: snapshot = {**state,'lines':list(state['lines']),'files':dict(state['files']),
+                                   'live_generation':live_generation}
             snapshot['defaults'] = defaults
             return self.respond(200,snapshot)
+        if path == '/api/live':
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                after = max(0, int(query.get('after', ['0'])[0]))
+                generation = int(query.get('generation', ['0'])[0])
+            except ValueError:
+                return self.respond(400,{'error':'Некорректный номер снимка'})
+            with lock:
+                current = live_generation
+                if generation != current: after = 0
+                frames = [f for f in live_frames if f['seq'] > after][:200]
+                latest = live_frames[-1]['seq'] if live_frames else 0
+                battle = state.get('battle')
+            return self.respond(200,{'generation':current,'frames':frames,'latest':latest,'battle':battle})
         if path.startswith('/files/'):
             name = path.removeprefix('/files/')
             if not re.fullmatch(r'view-(?:map|report)-[A-Za-z0-9-]+\.html',name): return self.respond(404,{'error':'Not found'})
@@ -112,24 +207,43 @@ class Handler(BaseHTTPRequestHandler):
             if target.is_file(): return self.respond(200,target.read_bytes(),'text/html; charset=utf-8')
         return self.respond(404,{'error':'Not found'})
     def do_POST(self):
-        global process
-        if not self.valid_host() or self.headers.get('Origin') not in (f'http://127.0.0.1:{args.port}',f'http://localhost:{args.port}'):
+        global process, live_generation
+        if not self.valid_host() or self.headers.get('Origin') != 'http://' + self.headers.get('Host',''):
             return self.respond(403,{'error':'Forbidden'})
-        if self.path != '/api/start': return self.respond(404,{'error':'Not found'})
+        if self.path not in ('/api/login','/api/start'): return self.respond(404,{'error':'Not found'})
         try:
             length = int(self.headers.get('Content-Length','0'))
             if length <= 0 or length > 16384: raise ValueError('Некорректный размер запроса')
             data = json.loads(self.rfile.read(length))
             if not isinstance(data,dict): raise ValueError('Некорректные данные')
+            if self.path == '/api/login':
+                supplied = data.get('key', '')
+                if not isinstance(supplied, str) or len(supplied) > 128: raise ValueError('Некорректный ключ')
+                with lock:
+                    now = time.monotonic()
+                    attempts = login_attempts.setdefault(self.client_address[0], deque())
+                    while attempts and attempts[0] < now - 60: attempts.popleft()
+                    if len(attempts) >= 5: return self.respond(429,{'error':'Слишком много попыток. Подождите минуту.'})
+                    attempts.append(now)
+                    if access_key is None or not hmac.compare_digest(supplied, access_key):
+                        return self.respond(401,{'error':'Неверный ключ доступа'})
+                    attempts.clear()
+                    session = secrets.token_urlsafe(32)
+                    sessions.add(session)
+                return self.respond(200,{'ok':True},headers={'Set-Cookie': f'ta_session={session}; HttpOnly; SameSite=Strict; Path=/'})
+            if not self.authenticated(): return self.respond(401,{'error':'Требуется ключ доступа'})
             cmd = build_command(data)
             with lock:
                 if state['status'] == 'running': return self.respond(409,{'error':'Партия уже запущена'})
                 process = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
-                state.update(status='running',lines=deque(maxlen=400),exit_code=None,files={},pid=process.pid)
+                live_generation += 1
+                live_frames.clear()
+                state.update(status='running',lines=deque(maxlen=400),exit_code=None,files={},pid=process.pid,
+                             battle={'map':data['map'],'root':data['root'],'trace_every':data['trace_every']})
                 threading.Thread(target=run_job,args=(cmd,),daemon=True).start()
             self.respond(200,{'ok':True})
         except (ValueError,TypeError,json.JSONDecodeError,OSError) as exc:
             self.respond(400,{'error':str(exc)})
 
-print(f'Откройте http://127.0.0.1:{args.port} (сервер доступен только на этой машине)',flush=True)
-ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()
+print(f'Откройте http://{args.listen}:{args.port}',flush=True)
+ThreadingHTTPServer((str(listen_ip),args.port),Handler).serve_forever()
