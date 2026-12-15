@@ -98,7 +98,7 @@ func (b *llmBrain) Think(k *aikit.Kit, o *aikit.Obs) {
 	if len(spots) > 20 {
 		spots = spots[:20]
 	}
-	obs := map[string]any{"tick": o.Tick, "metal": o.Metal, "energy": o.Energy, "home": []int32{k.Map.HomeX, k.Map.HomeZ}, "map_width": k.Map.WorldW, "map_height": k.Map.WorldH, "units": own, "enemies": enemy, "metal_spots": spots, "last_result": k.Last, "order_codes": map[string]int{"idle": int(aikit.OrderIdle), "build": int(aikit.OrderBuild), "get_built": int(aikit.OrderGetBuilt)}}
+	obs := map[string]any{"tick": o.Tick, "metal": o.Metal, "energy": o.Energy, "home": []int32{k.Map.HomeX, k.Map.HomeZ}, "map_width": k.Map.WorldW, "map_height": k.Map.WorldH, "start_positions": k.Map.Starts, "units": own, "enemies": enemy, "metal_spots": spots, "last_result": k.Last, "order_codes": map[string]int{"idle": int(aikit.OrderIdle), "build": int(aikit.OrderBuild), "get_built": int(aikit.OrderGetBuilt)}}
 	data, err := json.Marshal(obs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "llm observation:", err)

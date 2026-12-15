@@ -15,6 +15,7 @@ parser.add_argument('--map', default='Great Divide')
 parser.add_argument('--seed', type=int, default=1234)
 parser.add_argument('--ticks', type=int, default=2700)
 parser.add_argument('--interval', type=int, default=300)
+parser.add_argument('--trace-every', type=int, default=300, help='map snapshot interval in game ticks (30 ticks = 1 second)')
 parser.add_argument('--root', type=Path, required=True, help='installed Total Annihilation data directory')
 parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
 parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
@@ -24,8 +25,8 @@ parser.add_argument('--dsh-path', default='dsh', help='DSH executable path on th
 parser.add_argument('--provider', required=True, help='DSH provider ID')
 parser.add_argument('--model', required=True, help='model ID configured in DSH')
 args = parser.parse_args()
-if args.ticks <= 0 or args.interval <= 0 or args.seed < 0:
-    parser.error('ticks and interval must be positive and seed nonnegative')
+if args.ticks <= 0 or args.interval <= 0 or args.trace_every <= 0 or args.seed < 0:
+    parser.error('ticks, interval and trace-every must be positive and seed nonnegative')
 if any(not re.fullmatch(r'[A-Za-z0-9._/-]+', value) for value in (args.provider, args.model)):
     parser.error('provider and model must contain only letters, digits, dot, underscore, slash or hyphen')
 if args.ssh_target.startswith('-'):
@@ -36,12 +37,14 @@ directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + str(os.getpid())
 log_path = directory / ('run-' + stamp + '.jsonl')
 report_path = directory / ('report-' + stamp + '.json')
+trace_path = directory / ('trace-' + stamp + '.json')
 arena = args.arena.expanduser()
 root = args.root.expanduser()
 game_cmd = [str(arena), 'match', '-root', str(root), '-map', args.map,
             '-seed', str(args.seed), '-raw-seed', '-ticks', str(args.ticks),
             '-p', f'llm:medium:0:think={args.interval},react=1', '-p',
-            'retail:medium:1', '-out', str(report_path)]
+            'retail:medium:1', '-out', str(report_path),
+            '-trace', str(trace_path), '-trace-every', str(args.trace_every)]
 patch_lines = ['- id: agent-default-model', '  config:',
                f'    provider: {args.provider}', f'    model: {args.model}']
 remote = ("umask 077; p=$(mktemp /tmp/dsh-ta-profile.XXXXXX.yml); "
@@ -53,9 +56,10 @@ ssh_cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
 if args.ssh_key:
     ssh_cmd += ['-i', str(args.ssh_key.expanduser()), '-o', 'IdentitiesOnly=yes']
 ssh_cmd += [args.ssh_target, remote]
-prompt = '''You are a Total Annihilation AI commander. Return ONLY JSON, without markdown or explanation: {"commands":[...]}. At most 3 commands per observation, at most one command for each actor. Available commands: {"kind":"build","actor":number,"product":"unit key","x":number,"z":number,"spot":number}; {"kind":"produce","actor":number,"product":"unit key","count":number}; {"kind":"move","actor":number,"x":number,"z":number}; {"kind":"attack","actor":number,"target":number}. Use your own completed units only and exact product keys listed in their build_options. For metal extractor use spot index listed in metal_spots; for other buildings use spot -1, near the builder. Priorities: build an extractor, a solar collector, then a vehicle or kbot factory and produce units. After the opening, produce combat units, explore the map, and attack visible enemies. Do not interrupt a builder whose order is build or repeat structures already built or under construction. Units and structures under construction are listed in units. An empty commands list is valid while a builder is busy. When giving a build, its x,z must be in map bounds. No tools. Observation follows:\n'''
+prompt = '''You are a Total Annihilation AI commander. Return ONLY JSON, without markdown or explanation: {"commands":[...]}. At most 3 commands per observation, at most one command for each actor. Available commands: {"kind":"build","actor":number,"product":"unit key","x":number,"z":number,"spot":number}; {"kind":"produce","actor":number,"product":"unit key","count":number}; {"kind":"move","actor":number,"x":number,"z":number}; {"kind":"attack","actor":number,"target":number}. Use your own completed units only and exact product keys listed in their build_options. For metal extractor use spot index listed in metal_spots; for other buildings use spot -1, near the builder. Priorities: build an extractor, a solar collector, then a vehicle or kbot factory and produce units. After the opening, produce combat units, explore the map, and attack visible enemies. start_positions are public possible starting sites, without owner labels; use scouts to investigate sites other than your own home. Do not interrupt a builder whose order is build or repeat structures already built or under construction. Units and structures under construction are listed in units. An empty commands list is valid while a builder is busy. When giving a build, its x,z must be in map bounds. No tools. Observation follows:\n'''
 
-print('Experiment log:', log_path, 'VM report:', report_path, flush=True)
+print('Experiment log:', log_path, 'VM report:', report_path,
+      'VM trace:', trace_path, flush=True)
 game = subprocess.Popen(game_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         text=True, bufsize=1)
 assert game.stdin is not None and game.stdout is not None
@@ -66,6 +70,16 @@ try:
                 print(line, end='', flush=True)
                 continue
             obs = json.loads(line[len('TA_OBS '):])
+            if obs['tick'] >= args.ticks:
+                # The arena stops at this tick, before any new batch can apply.
+                log.write(json.dumps({'tick': obs['tick'], 'observation': obs,
+                                      'actions': {'commands': []}, 'seconds': 0,
+                                      'error': '', 'terminal_observation': True},
+                                     ensure_ascii=False) + '\n')
+                log.flush()
+                game.stdin.write('TA_ACT {"commands":[]}\n')
+                game.stdin.flush()
+                continue
             start = time.monotonic()
             error = ''
             raw = ''
