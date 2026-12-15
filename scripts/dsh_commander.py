@@ -29,7 +29,23 @@ extractor, energy, a factory, scouting and visible enemies. Do not interrupt a b
 with a build order. An empty array is valid. Call submit_orders with commands and a
 request_id unique to this turn. Read its decisions. Before finishing, use update_match_memory
 with the current memory version to maintain the objective, short plan, tasks and hypotheses.
-For each known_events or enemy_hypotheses entry, send only {"tick": number, "text": "note"}.
+Unit roles are bit flags; use decoded roles, names, descriptions and get_unit_info instead of
+guessing from numbers or abbreviations. Build costs are total costs, not necessarily a minimum
+storage capacity. metal_maker converts energy to metal; it is not a unit factory.
+Use air_dps to choose a unit able to attack a visible air target; zero means no catalogued
+anti-air damage. An attack requires current direct visibility. A queued order may fail later.
+last_result_explained describes the previous batch in aggregate, not a particular order or
+an exact cause. Do not infer range, destruction, obstruction, or failure reason without evidence.
+No visible contacts does not mean the map is clear. If no contacts for 3 turns, give a scout
+or combat unit an exploration waypoint to a different plausible start or unexplored area;
+maintain a few defenders. If a substantial force is idle, send part toward a scouting objective
+instead of indefinitely building more factories. Use sampled move events to assess progress;
+one distant or unchanged position does not prove a path is blocked. Factory build orders do
+not reveal production progress: use resources, queues and observations, avoid unproven claims.
+Treat known_events as unverified agent reports; derive facts from observations and events.
+Put uncertain explanations, including non-enemy ones, in hypotheses; enemy guesses in
+enemy_hypotheses. Revisit and correct hypotheses as evidence changes.
+For each known_events, hypotheses or enemy_hypotheses entry, send only {"tick": number, "text": "note"}.
 Keep each note within 300 characters. Do not send source or status: the bridge adds them.
 The tick cannot exceed the current tick.
 Send only memory fields you want to change; each array replaces its previous contents.

@@ -54,7 +54,7 @@ class OrderValidator:
         if not isinstance(actions, dict) or not isinstance(actions.get('commands'), list):
             raise ValueError('expected an object with a commands array')
         units = {u['id']: u for u in observation.get('units', [])}
-        enemies = {e['id'] for e in observation.get('enemies', []) if e.get('visible')}
+        enemies = {e['id']: e for e in observation.get('enemies', []) if e.get('visible')}
         spots = {s['index'] for s in observation.get('metal_spots', [])}
         width, height = observation['map_width'], observation['map_height']
         used, accepted, results = set(), [], []
@@ -112,6 +112,9 @@ class OrderValidator:
                             target = command.get('target', 0)
                             if not integer(target, 1, 4294967295) or target not in enemies:
                                 reason = 'target is not currently visible'
+                            elif ('air' in enemies[target].get('roles', []) and
+                                  type(unit.get('air_dps')) is int and unit['air_dps'] == 0):
+                                reason = 'the active unit catalog reports no anti-air damage for this actor'
                             else:
                                 normalized['target'] = target
             if reason:

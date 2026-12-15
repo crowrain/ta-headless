@@ -29,6 +29,11 @@ parser.add_argument('--ssh-key', default='')
 parser.add_argument('--dsh-path', default='dsh')
 parser.add_argument('--provider', default='')
 parser.add_argument('--model', default='')
+parser.add_argument('--mcp-python', default=str(Path.home() / 'ta-headless-mcp/.venv/bin/python'))
+parser.add_argument('--remote-python', default='/home/denis/ta-commander/.venv/bin/python')
+parser.add_argument('--remote-commander', default='/home/denis/ta-commander/dsh_commander.py')
+parser.add_argument('--remote-runner', default='/home/denis/ta-commander/remote_commander.py')
+parser.add_argument('--remote-output', default='/home/denis/ta-commander/ui-runs')
 args = parser.parse_args()
 try:
     listen_ip = ipaddress.IPv4Address(args.listen)
@@ -52,7 +57,7 @@ output_dir = Path(args.output_dir).expanduser().resolve()
 output_dir.mkdir(parents=True, exist_ok=True)
 defaults = {k: getattr(args, k) for k in ('root','ssh_target','ssh_key','dsh_path','provider','model')}
 defaults.update({'map':'The Pass','seed':1234,'ticks':18000,'interval':900,'trace_every':300,
-                 'level':'hard','opponent':'retail','opponent_persona':'hard'})
+                 'level':'hard','opponent':'retail','opponent_persona':'hard','controller':'mcp'})
 lock = threading.Lock()
 state = {'status':'idle','lines':deque(maxlen=400),'exit_code':None,'files':{},'pid':None,'stop_requested':False}
 process = None
@@ -122,7 +127,12 @@ def build_command(data):
         values[key] = data[key]
     unlimited = data.get('unlimited', False)
     if not isinstance(unlimited, bool): raise ValueError('Некорректное поле: unlimited')
-    cmd = [sys.executable, str(BASE/'scripts/run.py'), '--live', '--output-dir', str(output_dir)]
+    controller = data.get('controller', 'mcp')
+    if controller not in ('mcp', 'simple'): raise ValueError('Некорректный режим управления')
+    cmd = [sys.executable, str(BASE/'scripts'/('mcp_launcher.py' if controller == 'mcp' else 'run.py')), '--live', '--output-dir', str(output_dir)]
+    if controller == 'mcp':
+        for key in ('mcp_python', 'remote_python', 'remote_commander', 'remote_runner', 'remote_output'):
+            cmd.extend(['--' + key.replace('_', '-'), getattr(args, key)])
     if unlimited: cmd.append('--unlimited')
     for k,v in values.items():
         if v != '': cmd.extend(['--'+k.replace('_','-'), str(v)])

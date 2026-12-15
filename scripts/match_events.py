@@ -1,5 +1,6 @@
 """Derive player-visible events from consecutive arena observations."""
 import copy
+import math
 
 
 class ObservationEvents:
@@ -8,6 +9,7 @@ class ObservationEvents:
         self.previous = None
         self.stationary_ticks = stationary_ticks
         self.motion = {}
+        self.production = {}
         self.idle = set()
         self.resource_status = {}
         self.sequence = 0
@@ -37,7 +39,7 @@ class ObservationEvents:
     def _blips(obs):
         return {(c['x'], c['z']) for c in obs.get('enemies', []) if not c.get('visible')}
 
-    def observe(self, current, previous_turn=None):
+    def observe(self, current, previous_turn=None, previous_actions=None):
         obs = current['observation']
         prior = self.previous
         tick, turn = current['tick'], current['turn_id']
@@ -53,6 +55,24 @@ class ObservationEvents:
         units = {self._own_key(u): u for u in obs.get('units', [])}
         if prior is not None:
             old = {self._own_key(u): u for u in prior.get('units', [])}
+            old_by_id = {u['id']: u for u in prior.get('units', [])}
+            new_by_id = {u['id']: u for u in obs.get('units', [])}
+            for command in previous_actions or []:
+                if command.get('kind') != 'move':
+                    continue
+                before, after = old_by_id.get(command.get('actor')), new_by_id.get(command.get('actor'))
+                if not before or not after or self._own_key(before) != self._own_key(after):
+                    continue
+                if any(type(value) is not int for value in (before.get('x'), before.get('z'), after.get('x'), after.get('z'), command.get('x'), command.get('z'))):
+                    continue
+                target = (command['x'], command['z'])
+                start = (before['x'], before['z'])
+                end = (after['x'], after['z'])
+                emit('move_observation', 'observation_difference', 'observed_change',
+                     id=after['id'], generation=after.get('generation', 0), start=start, end=end,
+                     destination=target, displacement=round(math.dist(start, end)),
+                     distance_before=round(math.dist(start, target)), distance_after=round(math.dist(end, target)),
+                     note='Sampled positions after a move request, not proof of the route, failure, or final arrival. Check the batch result.')
             for key in sorted(units.keys() - old.keys()):
                 unit = units[key]
                 emit('own_unit_appeared', 'observation_difference', 'observed_change',
@@ -146,5 +166,23 @@ class ObservationEvents:
                 motion['reported'] = True
             new_motion[key] = motion
         self.motion = new_motion
+        # A factory remaining in a build order may be working, blocked, or resource-starved.
+        new_production = {}
+        build_code = codes.get('build')
+        for key, unit in units.items():
+            if ('factory' not in unit.get('roles', []) or build_code is None or
+                    unit.get('order') != build_code or not unit.get('built')):
+                continue
+            previous = self.production.get(key)
+            start = previous['since_tick'] if previous else tick
+            reported = previous['reported'] if previous else False
+            if tick - start >= self.stationary_ticks * 2 and not reported:
+                emit('factory_order_continues', 'observation_difference', 'heuristic',
+                     id=key[0], generation=key[1], unit_type=unit.get('type'),
+                     unchanged_since_tick=start, queue=unit.get('queue'),
+                     note='Factory retained a build order across sampled observations. Progress and output attribution are unavailable; this does not prove a blockage.')
+                reported = True
+            new_production[key] = {'since_tick': start, 'reported': reported}
+        self.production = new_production
         self.previous = copy.deepcopy(obs)
         return events

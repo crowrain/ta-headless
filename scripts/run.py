@@ -12,6 +12,7 @@ import sys
 import time
 
 from match_service import ArenaProcess, LivePublisher, MatchJournal, MatchManager
+from unit_knowledge import enrich_observation
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--map', default='Great Divide')
@@ -89,7 +90,7 @@ try:
             if not line.startswith('TA_OBS '):
                 publisher.publish(line)
                 continue
-            obs = json.loads(line[len('TA_OBS '):])
+            obs = enrich_observation(json.loads(line[len('TA_OBS '):]))
             current = manager.observe(obs)
             if not args.unlimited and obs['tick'] >= args.ticks:
                 # The arena stops at this tick, before any new batch can apply.

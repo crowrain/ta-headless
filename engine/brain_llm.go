@@ -25,23 +25,36 @@ func (*llmBrain) Name() string    { return "llm" }
 func (*llmBrain) Init(*aikit.Kit) {}
 
 type gameUnit struct {
-	ID      uint32    `json:"id"`
-	Gen     uint32    `json:"generation"`
-	Type    string    `json:"type"`
-	X       int32     `json:"x"`
-	Z       int32     `json:"z"`
-	HP      int32     `json:"hp"`
-	MaxHP   int32     `json:"max_hp"`
-	Built   bool      `json:"built"`
-	Order   int       `json:"order"`
-	Queue   int32     `json:"queue"`
-	Options []product `json:"build_options,omitempty"`
+	ID          uint32    `json:"id"`
+	Gen         uint32    `json:"generation"`
+	Type        string    `json:"type"`
+	X           int32     `json:"x"`
+	Z           int32     `json:"z"`
+	HP          int32     `json:"hp"`
+	MaxHP       int32     `json:"max_hp"`
+	Built       bool      `json:"built"`
+	Order       int       `json:"order"`
+	Queue       int32     `json:"queue"`
+	Role        uint32    `json:"role"`
+	AirDPS      int32     `json:"air_dps"`
+	SurfaceDPS  int32     `json:"surface_dps"`
+	WeaponRange int32     `json:"weapon_range"`
+	Speed       int32     `json:"speed"`
+	Name        string    `json:"name,omitempty"`
+	Description string    `json:"description,omitempty"`
+	Options     []product `json:"build_options,omitempty"`
 }
 type product struct {
-	Key    string `json:"key"`
-	Metal  int32  `json:"metal"`
-	Energy int32  `json:"energy"`
-	Role   uint32 `json:"role"`
+	Key         string `json:"key"`
+	Metal       int32  `json:"metal"`
+	Energy      int32  `json:"energy"`
+	Role        uint32 `json:"role"`
+	AirDPS      int32  `json:"air_dps"`
+	SurfaceDPS  int32  `json:"surface_dps"`
+	WeaponRange int32  `json:"weapon_range"`
+	Speed       int32  `json:"speed"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 type spot struct {
 	Index int   `json:"index"`
@@ -69,10 +82,17 @@ func (b *llmBrain) Think(k *aikit.Kit, o *aikit.Obs) {
 		if u.Info == nil {
 			continue
 		}
-		q := gameUnit{ID: uint32(u.H), Gen: u.Gen, Type: u.Info.Key, X: u.X, Z: u.Z, HP: u.HP, MaxHP: u.MaxHP, Built: u.Built, Order: int(u.Order), Queue: u.QueueLen}
+		q := gameUnit{ID: uint32(u.H), Gen: u.Gen, Type: u.Info.Key, X: u.X, Z: u.Z, HP: u.HP, MaxHP: u.MaxHP, Built: u.Built, Order: int(u.Order), Queue: u.QueueLen, Role: uint32(u.Info.Role), AirDPS: u.Info.AirDPS, SurfaceDPS: u.Info.SurfaceDPS(), WeaponRange: u.Info.Range, Speed: u.Info.Speed}
+		if u.Info.Def != nil {
+			q.Name, q.Description = u.Info.Def.Name, u.Info.Def.Description
+		}
 		for _, p := range u.Info.Builds {
 			if p != nil {
-				q.Options = append(q.Options, product{p.Key, p.Metal, p.Energy, uint32(p.Role)})
+				item := product{Key: p.Key, Metal: p.Metal, Energy: p.Energy, Role: uint32(p.Role), AirDPS: p.AirDPS, SurfaceDPS: p.SurfaceDPS(), WeaponRange: p.Range, Speed: p.Speed}
+				if p.Def != nil {
+					item.Name, item.Description = p.Def.Name, p.Def.Description
+				}
+				q.Options = append(q.Options, item)
 			}
 		}
 		own = append(own, q)
@@ -80,10 +100,17 @@ func (b *llmBrain) Think(k *aikit.Kit, o *aikit.Obs) {
 	enemy := make([]map[string]any, 0, len(o.Enemy))
 	for _, e := range o.Enemy {
 		typ := "unknown"
-		if e.Info != nil {
+		if e.Visible && e.Info != nil {
 			typ = e.Info.Key
 		}
-		enemy = append(enemy, map[string]any{"id": uint32(e.H), "type": typ, "x": e.X, "z": e.Z, "visible": e.Visible})
+		contact := map[string]any{"id": uint32(e.H), "type": typ, "x": e.X, "z": e.Z, "visible": e.Visible}
+		if e.Visible && e.Info != nil {
+			contact["role"] = uint32(e.Info.Role)
+			if e.Info.Def != nil {
+				contact["name"], contact["description"] = e.Info.Def.Name, e.Info.Def.Description
+			}
+		}
+		enemy = append(enemy, contact)
 	}
 	spots := make([]spot, 0, len(k.Map.Spots))
 	for i, s := range k.Map.Spots {

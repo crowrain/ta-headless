@@ -9,14 +9,14 @@ class MatchMemory:
     MAX_BYTES = 16384
     MAX_CONTACTS = 40
     LIST_LIMITS = {'plan': 12, 'assignments': 20, 'tasks': 12, 'strategy_changes': 8,
-                   'known_events': 20, 'enemy_hypotheses': 12}
+                   'known_events': 20, 'hypotheses': 12, 'enemy_hypotheses': 12}
 
     def __init__(self, path, match_id):
         self.path = Path(path)
         self.match_id = match_id
         self.data = {'match_id': match_id, 'version': 0, 'updated_tick': None,
                      'objective': '', 'plan': [], 'assignments': [], 'tasks': [],
-                     'strategy_changes': [], 'known_events': [], 'enemy_hypotheses': [],
+                     'strategy_changes': [], 'known_events': [], 'hypotheses': [], 'enemy_hypotheses': [],
                      'contact_history': []}
         self._save(self.data)
 
@@ -69,11 +69,15 @@ class MatchMemory:
             contact = current_contacts.get(item['contact_key'])
             item['currently_detected'] = contact is not None
             item['currently_visible'] = bool(contact and contact.get('visible'))
-        for item in data['enemy_hypotheses']:
-            item.update(source='model_inference', status='hypothesis')
+        for field in ('hypotheses', 'enemy_hypotheses'):
+            for item in data[field]:
+                item.update(source='model_inference', status='hypothesis')
         for item in data['known_events']:
             item.update(source='agent_reported', status='unverified')
         data['current_tick'] = observation.get('tick')
+        data['memory_notice'] = ('known_events are agent-reported and unverified, not independently confirmed. '
+                                 'Plans and assignments are agent intentions. Inferences belong in hypotheses; '
+                                 'consult observations and bridge events for evidence.')
         data['contact_history_notice'] = ('Historical observations, not current targets. '
                                           'Sensor blips have no stable unit identity; only currently visible contacts can be attacked.')
         return data
@@ -94,12 +98,12 @@ class MatchMemory:
             else:
                 if not isinstance(value, list) or len(value) > self.LIST_LIMITS[key]:
                     raise ValueError(f'{key} must be an array of at most {self.LIST_LIMITS[key]} entries')
-                if key in ('known_events', 'enemy_hypotheses'):
+                if key in ('known_events', 'hypotheses', 'enemy_hypotheses'):
                     for entry in value:
                         if (not isinstance(entry, dict) or not {'tick', 'text'} <= set(entry) or
                                 set(entry) - {'tick', 'text', 'source', 'status'}):
                             raise ValueError(f'{key} entries must contain tick and text')
-                        expected = (('model_inference', 'hypothesis') if key == 'enemy_hypotheses'
+                        expected = (('model_inference', 'hypothesis') if key in ('hypotheses', 'enemy_hypotheses')
                                     else ('agent_reported', 'unverified'))
                         if (entry.get('source', expected[0]), entry.get('status', expected[1])) != expected:
                             raise ValueError(f'{key} source and status cannot be changed')

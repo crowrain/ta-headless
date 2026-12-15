@@ -6,6 +6,7 @@ import copy
 import hmac
 import functools
 import json
+import re
 import signal
 from pathlib import Path
 import sys
@@ -16,6 +17,7 @@ import uuid
 from match_service import ArenaProcess, MatchJournal, MatchManager, OrderValidator
 from match_memory import MatchMemory
 from match_events import ObservationEvents
+from unit_knowledge import enrich_observation
 
 
 class MatchRuntime:
@@ -32,6 +34,7 @@ class MatchRuntime:
         self.results = deque(maxlen=1000)
         self.previous = None
         self.previous_turn = None
+        self.previous_actions = []
         self.failure = ''
         output = args.output_dir.expanduser()
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -49,7 +52,7 @@ class MatchRuntime:
             cmd.append('-unlimited')
         self.arena = None
         try:
-            self.arena = ArenaProcess(cmd)
+            self.arena = ArenaProcess(cmd, live=args.live)
             self.manager = MatchManager(self.arena, self.journal)
             self.memory = MatchMemory(output / ('memory-' + stamp + '.json'), self.manager.match_id)
         except Exception:
@@ -64,12 +67,13 @@ class MatchRuntime:
 
     def _record_events(self, current):
         obs = current['observation']
-        for event in self.event_detector.observe(current, self.previous_turn):
+        for event in self.event_detector.observe(current, self.previous_turn, self.previous_actions):
             self.events.append(event)
             self.journal.write('game_event', data=event)
         if self.previous is not None and self.previous_turn is not None:
             self.results.append({'turn_id': self.previous_turn, 'observed_at_tick': current['tick'],
                                  'last_result': copy.deepcopy(obs.get('last_result')),
+                                 'last_result_explained': copy.deepcopy(obs.get('last_result_explained')),
                                  'source': 'arena_aggregate'})
         self.previous = copy.deepcopy(obs)
 
@@ -84,6 +88,7 @@ class MatchRuntime:
                                       ensure_ascii=False) + '\n')
         self.run_log.flush()
         self.previous_turn = current['turn_id']
+        self.previous_actions = copy.deepcopy(sent['actions']['commands'])
         self.ready.set()
         return sent
 
@@ -94,7 +99,7 @@ class MatchRuntime:
                     # No arena output is permitted on MCP stdout.
                     print(line, end='', file=sys.stderr, flush=True)
                     continue
-                obs = json.loads(line[len('TA_OBS '):])
+                obs = enrich_observation(json.loads(line[len('TA_OBS '):]))
                 with self.lock:
                     if self.closed:
                         break
@@ -234,6 +239,7 @@ def main():
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--ticks', type=int, default=18000)
     parser.add_argument('--unlimited', action='store_true', help='play without a tick limit')
+    parser.add_argument('--live', action='store_true', help='publish live map frames to stderr')
     parser.add_argument('--interval', type=int, default=900)
     parser.add_argument('--trace-every', type=int, default=300)
     parser.add_argument('--turn-timeout', type=float, default=120)
@@ -319,7 +325,7 @@ def main():
     @journal_tool
     def update_match_memory(match_id: str, turn_id: int, observation_id: str,
                             expected_version: int, changes: dict) -> dict:
-        """Update only the fields you want to change. Read memory first and use its version. objective is a string; plan, assignments, tasks and strategy_changes are arrays of strings. For known_events and enemy_hypotheses, send entries as {tick, text} only: omit source and status, which the bridge adds. Each text is 1–300 characters. Tick must not exceed the current tick. Arrays replace previous values. Historical contacts cannot be edited. If rejected, correct the request and retry with the current version."""
+        """Update only fields you want to change; read memory first and use its version. objective is a string; plan, assignments, tasks and strategy_changes are arrays of strings. known_events, hypotheses and enemy_hypotheses entries use {tick, text}; omit source and status. known_events are agent-reported and unverified; put uncertain explanations in hypotheses. Each text is 1–300 characters and tick cannot exceed the current tick. Arrays replace previous values. Historical contacts cannot be edited."""
         return get_runtime().update_memory(match_id, turn_id, observation_id, expected_version, changes)
 
     @mcp.tool()
@@ -351,6 +357,37 @@ def main():
 
     @mcp.tool()
     @journal_tool
+    def get_unit_info(unit_type: str) -> dict:
+        """Catalog details for an own unit, available product, or currently visible enemy.
+
+        The external original-game guide may differ from the installed game or mods.
+        """
+        if not isinstance(unit_type, str) or not 1 <= len(unit_type) <= 64:
+            raise ValueError('unit_type must be a non-empty unit key')
+        obs = get_runtime().observation()
+        candidates = []
+        for unit in obs.get('units', []):
+            if unit.get('type', '').lower() == unit_type.lower():
+                candidates.append(unit)
+            candidates.extend(option for option in unit.get('build_options', [])
+                              if option.get('key', '').lower() == unit_type.lower())
+        candidates.extend(unit for unit in obs.get('enemies', [])
+                          if unit.get('visible') and unit.get('type', '').lower() == unit_type.lower())
+        if not candidates:
+            return {'unit_type': unit_type, 'available': False,
+                    'note': 'Not found among own units, available products, or currently visible contacts.'}
+        candidate = max(candidates, key=lambda item: len(item))
+        fields = ('key', 'type', 'name', 'description', 'role', 'roles', 'unknown_role_bits',
+                  'metal', 'energy', 'air_dps', 'surface_dps', 'weapon_range', 'speed', 'reference_url')
+        catalog = {key: candidate[key] for key in fields if key in candidate}
+        if re.fullmatch(r'[A-Za-z0-9_]{1,32}', unit_type):
+            catalog['reference_url'] = 'https://guide.coreprime.net/en/ta/units/' + unit_type.lower() + '/'
+        return {'unit_type': unit_type, 'available': True,
+                'catalog': catalog,
+                'note': 'Active game catalogue; the optional original-game reference may not match mods.'}
+
+    @mcp.tool()
+    @journal_tool
     def get_map_info() -> dict:
         """Return public map information available to the player."""
         obs = get_runtime().observation()
@@ -375,7 +412,9 @@ def main():
                       'truncated_by_limit': len(selected) > limit,
                       'history_may_be_truncated': bool(available and available[0]['seq'] > 1)}
             if include_hypotheses:
-                result['hypotheses'] = runtime.memory.read(None)['enemy_hypotheses']
+                memory = runtime.memory.read(None)
+                result['hypotheses'] = memory['enemy_hypotheses']
+                result['general_hypotheses'] = memory['hypotheses']
             return result
 
     @mcp.tool()

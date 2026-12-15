@@ -4,11 +4,24 @@ import argparse
 from collections import Counter
 import html
 import json
+import re
 from pathlib import Path
 
 
 def esc(value):
     return html.escape(str(value))
+
+
+def unit_label(value):
+    key = str(value)
+    if not re.fullmatch(r'[A-Za-z0-9_]{1,32}', key):
+        return esc(key)
+    key = key.lower()
+    guide = 'https://guide.coreprime.net/en/ta/units/' + key + '/'
+    image = 'https://guide.coreprime.net/media/ta/units/' + key + '.png'
+    return (f'<a class="unit" href="{guide}" target="_blank" rel="noopener noreferrer">'
+            f'<img src="{image}" alt="" loading="lazy" referrerpolicy="no-referrer" '
+            f'onerror="this.hidden=true"><span>{esc(value)}</span></a>')
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -35,6 +48,8 @@ parts.append('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
              'th,td{text-align:left;padding:.45rem;border-bottom:1px solid #8885}'
              'th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}'
              '.barrow{display:grid;grid-template-columns:9rem 1fr 3rem;gap:.6rem;align-items:center;margin:.35rem 0}'
+             '.unit{display:inline-flex;align-items:center;gap:.4rem;color:inherit;overflow-wrap:anywhere}'
+             '.unit img{width:32px;height:32px;object-fit:contain;image-rendering:pixelated}.unit img[hidden]{display:none}'
              '.track{background:#8883;border-radius:4px;height:1rem}.bar{height:100%;background:#358cbe;border-radius:4px}'
              '@media(max-width:500px){.barrow{grid-template-columns:7rem 1fr 2rem}th,td{padding:.3rem}}'
              '</style></head><body>')
@@ -44,6 +59,9 @@ parts.append(f'<p class="muted">Карта: {esc(report["map"])} · seed: {esc(r
 parts.append('<p>Созданные объекты включают технику и постройки, строительство которых '
              'было начато. В том числе учитываются объекты, оставшиеся незавершёнными. '
              'Исходные командиры не входят в эти значения.</p>')
+parts.append('<p class="muted">Миниатюры и ссылки ведут в справочник '
+             '<a href="https://guide.coreprime.net/en/ta/units/" target="_blank" rel="noopener noreferrer">CORE PRIME</a>; '
+             'для модифицированных юнитов страница или картинка могут отсутствовать.</p>')
 for player in players:
     slot = int(player['slot'])
     built = {str(k): int(v) for k, v in player.get('built', {}).items()}
@@ -77,7 +95,7 @@ for player in players:
         maximum = max(built.values()) or 1
         parts.append('<div role="img" aria-label="Количество созданных объектов по типам">')
         for unit, count in sorted(built.items(), key=lambda item: (-item[1], item[0])):
-            parts.append(f'<div class="barrow"><span>{esc(unit)}</span><div class="track">'
+            parts.append(f'<div class="barrow"><span>{unit_label(unit)}</span><div class="track">'
                          f'<div class="bar" style="width:{count * 100 / maximum:.1f}%"></div>'
                          f'</div><strong>{count}</strong></div>')
         parts.append('</div>')
@@ -102,7 +120,7 @@ for player in players:
         parts.append('<table><thead><tr><th>Тип</th><th class="num">Завершено</th><th class="num">Потеряно</th>'
                      '<th class="num">Уничтожено</th></tr></thead><tbody>')
         for key in keys:
-            parts.append(f'<tr><td>{esc(key)}</td><td class="num">{finished[key]}</td><td class="num">{losses[key]}</td>'
+            parts.append(f'<tr><td>{unit_label(key)}</td><td class="num">{finished[key]}</td><td class="num">{losses[key]}</td>'
                          f'<td class="num">{credited[key]}</td></tr>')
         parts.append('</tbody></table>')
     else:
