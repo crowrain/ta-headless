@@ -63,6 +63,7 @@ try:
         token_path.write_text(token, encoding='ascii'); token_path.chmod(0o600)
         cmd = [args.mcp_python, str(base/'scripts/mcp_match.py'), '--transport', 'streamable-http', '--http-port', '18792', '--token-file', str(token_path), '--turn-timeout', '300']
         cmd += ['--control-socket', args.control_socket]
+        cmd += ['--provider', args.provider, '--model', args.model]
         for field in ('root','output_dir','map','seed','ticks','interval','trace_every','level','opponent','opponent_persona'):
             cmd += ['--' + field.replace('_','-'), str(getattr(args, field))]
         if args.unlimited: cmd.append('--unlimited')

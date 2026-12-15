@@ -9,7 +9,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('journal', type=Path)
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
-labels = {'observation': 'Наблюдение стороны', 'game_event': 'Событие по наблюдениям',
+labels = {'match_start': 'Параметры партии', 'observation': 'Наблюдение стороны', 'game_event': 'Событие по наблюдениям',
           'submission': 'Предложение агента и проверка моста', 'orders': 'Пакет приказов',
           'orders_sent': 'Приказы отправлены арене', 'memory_update': 'Запись памяти агента — не проверена',
           'agent_summary': 'Вывод агента — не проверен', 'operator_instruction': 'Указание оператора',

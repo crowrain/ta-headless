@@ -6,6 +6,7 @@ import copy
 import hmac
 import functools
 import json
+import logging
 import os
 import re
 import signal
@@ -20,6 +21,7 @@ from match_service import ArenaProcess, MatchJournal, MatchManager, OrderValidat
 from match_memory import MatchMemory
 from match_events import ObservationEvents
 from unit_knowledge import enrich_observation
+from match_experience import ExperienceStore, DEFAULT_STORE
 
 
 class MatchRuntime:
@@ -59,6 +61,11 @@ class MatchRuntime:
             self.arena = ArenaProcess(cmd, live=args.live)
             self.manager = MatchManager(self.arena, self.journal)
             self.memory = MatchMemory(output / ('memory-' + stamp + '.json'), self.manager.match_id)
+            self.experience = ExperienceStore(args.experience_store)
+            self.journal.write('match_start', match_id=self.manager.match_id, map=args.map, seed=args.seed,
+                               tick_limit=None if args.unlimited else args.ticks, interval=args.interval,
+                               level=args.level, opponent=args.opponent, opponent_persona=args.opponent_persona,
+                               provider=args.provider, model=args.model)
         except Exception:
             if self.arena is not None:
                 self.arena.close()
@@ -198,6 +205,7 @@ class MatchRuntime:
                     'units': [{k: u[k] for k in unit_fields if k in u} for u in obs.get('units', [])],
                     'contacts': copy.deepcopy(obs.get('enemies', [])),
                     'memory': self.memory.read(current if self.manager.state == 'waiting_for_agent' else None),
+                    'experience': self.experience.search(self.args.map, opponent=self.args.opponent, limit=5),
                     'instructions': copy.deepcopy(self.instructions[-30:]),
                     'timeline': copy.deepcopy(list(self.timeline)[-60:]), 'error': self.failure}
 
@@ -348,6 +356,9 @@ def main():
     parser.add_argument('--control-socket', type=Path, help='private local control socket for the command center')
     parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
     parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
+    parser.add_argument('--experience-store', type=Path, default=DEFAULT_STORE)
+    parser.add_argument('--provider', default='')
+    parser.add_argument('--model', default='')
     parser.add_argument('--map', default='The Pass')
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--ticks', type=int, default=18000)
@@ -382,6 +393,19 @@ def main():
     # Defer the match until a tool is called, so discovery cannot start a game.
     runtime = None
     runtime_lock = threading.Lock()
+    shutting_down = False
+
+    class ExpectedClosedStreamFilter(logging.Filter):
+        def filter(self, record):
+            if (record.name == 'mcp.server.streamable_http' and
+                    record.getMessage() == 'Error in standalone SSE writer' and record.exc_info and
+                    type(record.exc_info[1]).__name__ == 'ClosedResourceError' and
+                    (shutting_down or (runtime is not None and runtime.manager.state in
+                                       ('completed', 'failed', 'stopped')))):
+                return False
+            return True
+
+    logging.getLogger('mcp.server.streamable_http').addFilter(ExpectedClosedStreamFilter())
 
     def get_runtime():
         nonlocal runtime
@@ -557,7 +581,23 @@ def main():
         with get_runtime().lock:
             return {'results': copy.deepcopy(list(get_runtime().results)[-limit:])}
 
+    @mcp.tool()
+    @journal_tool
+    def search_experience(map_name: str = '', side: str = '', opponent: str = '',
+                          phase: str = '', topic: str = '', limit: int = 5) -> dict:
+        """Find evidence-linked notes from earlier matches; these are not facts about this match."""
+        bridge = get_runtime()
+        selected_map = map_name or bridge.args.map
+        selected_opponent = opponent or bridge.args.opponent
+        lessons = bridge.experience.search(selected_map, side, selected_opponent, phase, topic, limit)
+        return {'query': {'map': selected_map, 'side': side, 'opponent': selected_opponent,
+                          'phase': phase, 'topic': topic},
+                'lessons': lessons,
+                'note': 'Past-match hypotheses only; not evidence about the current opponent or current state.'}
+
     def stop_on_sigterm(signum, frame):
+        nonlocal shutting_down
+        shutting_down = True
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)

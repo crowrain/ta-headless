@@ -14,6 +14,10 @@ from mcp.client.streamable_http import streamable_http_client
 
 PROMPT = '''You command one turn of a Total Annihilation match. Use only mcp__ta__ tools.
 Call get_observation, read_match_memory, and get_recent_events at the start of every turn.
+At the start of a match and before a major strategy change, call search_experience with a short
+topic such as scouting, economy or attack. Past-match notes are hypotheses with evidence links,
+not facts about the current opponent or current game. Use them only when their conditions fit,
+and preserve their uncertainty in your plan.
 Event status identifies observed changes, visibility changes, aggregate results or heuristics;
 model hypotheses are not verified observations. Use the exact
 match_id, turn_id, observation_id in all calls. Memory contact_history records past
