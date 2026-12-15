@@ -14,6 +14,11 @@ from mcp.client.streamable_http import streamable_http_client
 
 PROMPT = '''You command one turn of a Total Annihilation match. Use only mcp__ta__ tools.
 Call get_observation, read_match_memory, and get_recent_events at the start of every turn.
+At the opening of a match, call get_strategy_guidance(topic='opening'). Before a material
+strategy change, request the relevant economy, build, scouting or combat topic. These are
+source-linked notes about original TA 3.1c, not guaranteed Nanolathe behavior. Check their
+caveats, then use the live observation, active catalogue, build_options and bridge validation
+to decide what is available and true in this match. Do not copy reference stats into orders.
 At the start of a match and before a major strategy change, call search_experience with a short
 topic such as scouting, economy or attack. Past-match notes are hypotheses with evidence links,
 not facts about the current opponent or current game. Use them only when their conditions fit,

@@ -22,6 +22,7 @@ from match_memory import MatchMemory
 from match_events import ObservationEvents
 from unit_knowledge import enrich_observation
 from match_experience import ExperienceStore, DEFAULT_STORE
+from game_knowledge import GameKnowledge
 
 
 class MatchRuntime:
@@ -62,6 +63,7 @@ class MatchRuntime:
             self.manager = MatchManager(self.arena, self.journal)
             self.memory = MatchMemory(output / ('memory-' + stamp + '.json'), self.manager.match_id)
             self.experience = ExperienceStore(args.experience_store)
+            self.game_knowledge = GameKnowledge(args.game_knowledge)
             self.journal.write('match_start', match_id=self.manager.match_id, map=args.map, seed=args.seed,
                                tick_limit=None if args.unlimited else args.ticks, interval=args.interval,
                                level=args.level, opponent=args.opponent, opponent_persona=args.opponent_persona,
@@ -357,6 +359,8 @@ def main():
     parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
     parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
     parser.add_argument('--experience-store', type=Path, default=DEFAULT_STORE)
+    parser.add_argument('--game-knowledge', type=Path,
+                        default=Path(__file__).resolve().parent.parent / 'data/game-knowledge/coreprime.json')
     parser.add_argument('--provider', default='')
     parser.add_argument('--model', default='')
     parser.add_argument('--map', default='The Pass')
@@ -540,6 +544,15 @@ def main():
         return {'unit_type': unit_type, 'available': True,
                 'catalog': catalog,
                 'note': 'Active game catalogue; the optional original-game reference may not match mods.'}
+
+    @mcp.tool()
+    @journal_tool
+    def get_strategy_guidance(topic: str = 'opening', limit: int = 4) -> dict:
+        """Return concise, source-linked TA strategy notes; verify every suggestion in the active game."""
+        bridge = get_runtime()
+        result = bridge.game_knowledge.search(topic, limit)
+        result['note'] = 'CORE PRIME is a reference for original TA 3.1c. Its facts may differ from Nanolathe or installed content; only current observations, active catalogue fields and bridge checks establish this match.'
+        return result
 
     @mcp.tool()
     @journal_tool

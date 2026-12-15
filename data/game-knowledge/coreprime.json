@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "reference": "CORE PRIME Total Annihilation guide",
+  "reference_scope": "Original Total Annihilation 3.1c mechanics and stock game content; not an authority for the active Nanolathe build or installed mods.",
+  "entries": [
+    {
+      "id": "economy-stalls",
+      "topics": ["opening", "economy"],
+      "title": "Resource shortages interrupt work",
+      "advice": "If metal or energy stocks repeatedly bottom out, do not add more simultaneous builders or production queues yet. Identify the limiting resource from current income, spending and stock observations, then restore a positive supply before scaling construction. In the reference rules, a stalled builder stops and later resumes; it does not simply build at a steady slower rate.",
+      "source": "https://guide.coreprime.net/en/ta/mechanics/income-and-stalls/",
+      "caveat": "Stall accounting and timing are described for retail TA 3.1c. Treat the stop-and-resume behavior as a hypothesis until confirmed in the active Nanolathe build; use its current resource observations and order results."
+    },
+    {
+      "id": "map-dependent-power",
+      "topics": ["opening", "economy"],
+      "title": "Choose power for the map and its risk",
+      "advice": "Do not assume wind is constant or that every map has useful wind, tidal power or geothermal vents. Compare available power options against current observed energy balance and the map. A cheaper variable source can be attractive on a windy map; map-dependent sources should not be queued just because they exist in the classic unit list.",
+      "source": "https://guide.coreprime.net/en/ta/mechanics/power-and-metal-makers/",
+      "caveat": "The guide's wind ranges and structure outputs are stock TA figures. The current map observation does not expose all climate metadata, so do not invent wind or tidal values; use only known map facts and live economy data."
+    },
+    {
+      "id": "metal-spot-yield",
+      "topics": ["opening", "economy", "scouting"],
+      "title": "Expand extractors onto known rich spots",
+      "advice": "Extractor yield depends on the ground under its footprint and, in the reference rules, is fixed when placed. Prefer an unclaimed high-value metal spot exposed by the current map data over repeatedly placing extractors on arbitrary ground. If the observation does not provide a spot's yield, do not guess it.",
+      "source": "https://guide.coreprime.net/en/ta/mechanics/metal-extractors/",
+      "caveat": "The exact footprint formula and yields are for retail TA 3.1c. Use active map spot values when supplied and the bridge's exact build options and spot indices for orders."
+    },
+    {
+      "id": "build-chain-from-catalog",
+      "topics": ["opening", "build"],
+      "title": "Plan the build chain from live options",
+      "advice": "Use the build tree as a planning aid, then verify every step against the current builder's build_options. Build chains differ by side and content pack; never order a factory, constructor or unit merely because it appears in the original-game reference. Avoid starting parallel construction that the observed economy cannot sustain.",
+      "source": "https://guide.coreprime.net/en/ta/build-tree/",
+      "caveat": "CORE PRIME includes original TA and expansion content. The installed Nanolathe catalogue and current actor build_options are authoritative for availability, keys and costs."
+    },
+    {
+      "id": "build-power-and-stalls",
+      "topics": ["build", "economy"],
+      "title": "More builders do not always mean faster progress",
+      "advice": "Compare builder capability and resource supply before assigning several constructors to one job. The guide documents rounded build power and independent resource spending by assisting builders; if resources are constrained, adding assistants can deepen a stall instead of shortening the build as expected.",
+      "source": "https://guide.coreprime.net/en/ta/mechanics/build-power/",
+      "caveat": "Build-power rounding and assistance details are from retail TA 3.1c. The observation may not expose build progress, so verify progress through later observations and resource results rather than assuming a rate."
+    },
+    {
+      "id": "scouting-and-sensors",
+      "topics": ["scouting", "combat"],
+      "title": "Radar contact and direct sight are different",
+      "advice": "Treat sensor contacts as leads for reconnaissance, not as proof that a target is directly visible or attackable. Send a scout to confirm a contact and refresh local information. An empty contact list is not proof that the map is clear.",
+      "source": "https://guide.coreprime.net/en/ta/mechanics/sight-and-radar/",
+      "caveat": "The bridge currently requires direct visibility for its attack command. Sensor and targeting details in the guide describe retail TA 3.1c; obey the active observation and bridge validation."
+    },
+    {
+      "id": "matchup-model-limits",
+      "topics": ["combat"],
+      "title": "Use unit comparisons to shortlist, not predict",
+      "advice": "Use damage and cost comparisons to shortlist candidate counters, then check the active unit catalogue and current visible enemy. The guide's duel estimates assume targets are in range and shots hit; its metal-for-metal model omits movement, terrain and range, so do not treat it as a battle forecast.",
+      "source": "https://guide.coreprime.net/en/ta/matchups/",
+      "caveat": "Comparison assumptions are stated by CORE PRIME. Prefer active air_dps, surface_dps, weapon_range and roles where present, and verify outcomes through later observations."
+    }
+  ]
+}
