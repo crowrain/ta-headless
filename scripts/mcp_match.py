@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Run one arena match controlled through MCP over stdio."""
+import argparse
+from collections import deque
+import copy
+import json
+import signal
+from pathlib import Path
+import sys
+import threading
+import time
+import uuid
+
+from match_service import ArenaProcess, MatchJournal, MatchManager, OrderValidator
+
+
+class MatchRuntime:
+    def __init__(self, args):
+        self.args = args
+        self.lock = threading.RLock()
+        self.ready = threading.Event()
+        self.closed = False
+        self.current = None
+        self.pending = []
+        self.submissions = {}
+        self.events = deque(maxlen=1000)
+        self.results = deque(maxlen=1000)
+        self.previous = None
+        self.previous_turn = None
+        self.failure = ''
+        output = args.output_dir.expanduser()
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
+        self.journal = MatchJournal(output / ('match-' + stamp + '.jsonl'))
+        self.run_log = (output / ('run-' + stamp + '.jsonl')).open('w', encoding='utf-8')
+        report = output / ('report-' + stamp + '.json')
+        trace = output / ('trace-' + stamp + '.json')
+        cmd = [str(args.arena.expanduser()), 'match', '-root', str(args.root.expanduser()),
+               '-map', args.map, '-seed', str(args.seed), '-raw-seed', '-ticks', str(args.ticks),
+               '-level', args.level, '-p', f'llm:medium:0:think={args.interval},react=1',
+               '-p', f'{args.opponent}:{args.opponent_persona}:1', '-out', str(report),
+               '-trace', str(trace), '-trace-every', str(args.trace_every)]
+        self.arena = None
+        try:
+            self.arena = ArenaProcess(cmd)
+            self.manager = MatchManager(self.arena, self.journal)
+        except Exception:
+            if self.arena is not None:
+                self.arena.close()
+            self.run_log.close()
+            self.journal.close()
+            raise
+        print(f'Match journal: {self.journal.file.name}; report: {report}; trace: {trace}', file=sys.stderr, flush=True)
+        self.thread = threading.Thread(target=self._run, name='arena-reader', daemon=True)
+        self.thread.start()
+
+    def _record_events(self, current):
+        obs = current['observation']
+        tick = current['tick']
+        if self.previous is not None:
+            for field, label in (('units', 'own_unit'), ('enemies', 'contact')):
+                before = {item['id'] for item in self.previous.get(field, [])}
+                after = {item['id'] for item in obs.get(field, [])}
+                for kind, ids in (('appeared', after - before), ('disappeared', before - after)):
+                    for unit_id in sorted(ids):
+                        self.events.append({'tick': tick, 'turn_id': current['turn_id'],
+                                            'type': f'{label}_{kind}', 'id': unit_id,
+                                            'source': 'observation_difference'})
+            if self.previous_turn is not None:
+                self.results.append({'turn_id': self.previous_turn, 'observed_at_tick': tick,
+                                     'last_result': copy.deepcopy(obs.get('last_result')),
+                                     'source': 'arena_aggregate'})
+        self.previous = copy.deepcopy(obs)
+
+    def _send_locked(self, current, error=''):
+        sent = self.manager.submit(current['match_id'], current['turn_id'],
+                                   current['observation_id'], {'commands': self.pending}, error=error)
+        self.run_log.write(json.dumps({'tick': current['tick'], 'observation': current['observation'],
+                                       'actions': sent['actions'], 'error': error,
+                                       'match_id': current['match_id'], 'turn_id': current['turn_id'],
+                                       'observation_id': current['observation_id'],
+                                       'terminal_observation': current['tick'] >= self.args.ticks},
+                                      ensure_ascii=False) + '\n')
+        self.run_log.flush()
+        self.previous_turn = current['turn_id']
+        self.ready.set()
+        return sent
+
+    def _run(self):
+        try:
+            for line in self.arena.lines():
+                if not line.startswith('TA_OBS '):
+                    # No arena output is permitted on MCP stdout.
+                    print(line, end='', file=sys.stderr, flush=True)
+                    continue
+                obs = json.loads(line[len('TA_OBS '):])
+                with self.lock:
+                    if self.closed:
+                        break
+                    self.ready.clear()
+                    self.current = self.manager.observe(obs)
+                    self.pending = []
+                    self.submissions = {}
+                    self._record_events(self.current)
+                    if obs['tick'] >= self.args.ticks:
+                        self._send_locked(self.current)
+                        continue
+                if not self.ready.wait(self.args.turn_timeout):
+                    with self.lock:
+                        if not self.closed and self.manager.state == 'waiting_for_agent':
+                            # A timed-out turn falls back to an empty batch.
+                            self.pending = []
+                            self._send_locked(self.current, error='turn timeout')
+                if self.closed:
+                    break
+            if not self.closed:
+                code = self.arena.process.wait()
+                with self.lock:
+                    if not self.closed:
+                        self.manager.finish('completed' if code == 0 else 'failed', exit_code=code)
+        except Exception as exc:
+            with self.lock:
+                self.failure = str(exc)
+                if not self.closed:
+                    self.manager.finish('failed', error=self.failure)
+            print('Arena error:', exc, file=sys.stderr, flush=True)
+        finally:
+            if self.arena.process.poll() is None:
+                self.arena.process.terminate()
+            self.arena.process.wait()
+
+    def _turn(self, match_id, turn_id, observation_id):
+        current = self.current
+        if (not current or self.manager.state != 'waiting_for_agent' or
+                (match_id, turn_id, observation_id) !=
+                (current['match_id'], current['turn_id'], current['observation_id'])):
+            raise ValueError('match or observation is not the current open turn')
+        return current
+
+    def observation(self):
+        with self.lock:
+            if self.current is None or self.manager.state != 'waiting_for_agent':
+                return {'match_id': self.manager.match_id, 'state': self.manager.state,
+                        'error': self.failure}
+            c = copy.deepcopy(self.current)
+            return {**c['observation'], 'match_id': c['match_id'], 'turn_id': c['turn_id'],
+                    'observation_id': c['observation_id'], 'state': self.manager.state}
+
+    def submit(self, match_id, turn_id, observation_id, request_id, commands):
+        with self.lock:
+            current = self._turn(match_id, turn_id, observation_id)
+            if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+                raise ValueError('request_id must be a non-empty string of at most 128 characters')
+            if not isinstance(commands, list) or len(commands) > 64:
+                raise ValueError('commands must be an array of at most 64 items')
+            if request_id in self.submissions:
+                old_commands, result = self.submissions[request_id]
+                if commands != old_commands:
+                    raise ValueError('request_id was already used with different commands')
+                return copy.deepcopy(result)
+            if len(self.submissions) >= 128 or len(self.pending) + len(commands) > 64:
+                raise ValueError('turn submission limit reached')
+            offset = len(self.pending)
+            proposed = self.pending + copy.deepcopy(commands)
+            _, decisions = OrderValidator.validate(current['observation'], {'commands': proposed})
+            new_decisions = copy.deepcopy(decisions[offset:])
+            for index, decision in enumerate(new_decisions):
+                decision['index'] = index
+            result = {'match_id': match_id, 'turn_id': turn_id, 'observation_id': observation_id,
+                      'request_id': request_id, 'status': 'queued_at_bridge',
+                      'decisions': new_decisions}
+            self.pending = proposed
+            self.submissions[request_id] = (copy.deepcopy(commands), copy.deepcopy(result))
+            self.journal.write('submission', **result, proposed=commands)
+            return result
+
+    def finish_turn(self, match_id, turn_id, observation_id):
+        with self.lock:
+            if match_id != self.manager.match_id:
+                raise ValueError('wrong match_id')
+            key = (turn_id, observation_id)
+            if key in self.manager.results:
+                return copy.deepcopy(self.manager.results[key])
+            current = self._turn(match_id, turn_id, observation_id)
+            return self._send_locked(current)
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.manager.state not in ('completed', 'failed', 'stopped'):
+                self.manager.finish('stopped', error='MCP connection closed')
+            self.ready.set()
+            if self.arena.process.poll() is None:
+                self.arena.process.terminate()
+        self.thread.join()
+        self.run_log.close()
+        self.journal.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--arena', type=Path, default=Path.home() / '.local/bin/nanolathe-llm-arena')
+    parser.add_argument('--output-dir', type=Path, default=Path.home() / 'ta-llm-experiments')
+    parser.add_argument('--map', default='The Pass')
+    parser.add_argument('--seed', type=int, default=1234)
+    parser.add_argument('--ticks', type=int, default=18000)
+    parser.add_argument('--interval', type=int, default=900)
+    parser.add_argument('--trace-every', type=int, default=300)
+    parser.add_argument('--turn-timeout', type=float, default=120)
+    parser.add_argument('--level', choices=('easy', 'medium', 'hard'), default='hard')
+    parser.add_argument('--opponent', choices=('retail', 'scripted', 'utility', 'tactics', 'util+tac'), default='retail')
+    parser.add_argument('--opponent-persona', choices=('easy', 'medium', 'hard', 'max'), default='hard')
+    args = parser.parse_args()
+    if args.seed < 0 or min(args.ticks, args.interval, args.trace_every, args.turn_timeout) <= 0:
+        parser.error('seed must be nonnegative and intervals, ticks and timeout must be positive')
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ImportError:
+        parser.error('MCP SDK is missing; install requirements-mcp.txt')
+    runtime = MatchRuntime(args)
+    mcp = FastMCP('TA match bridge')
+
+    @mcp.tool()
+    def get_observation() -> dict:
+        """Return the latest player observation, or the match state while no turn is open."""
+        return runtime.observation()
+
+    @mcp.tool()
+    def submit_orders(match_id: str, turn_id: int, observation_id: str,
+                      request_id: str, commands: list[dict]) -> dict:
+        """Queue commands for an open turn. Reuse request_id only when retrying the same request."""
+        return runtime.submit(match_id, turn_id, observation_id, request_id, commands)
+
+    @mcp.tool()
+    def finish_turn(match_id: str, turn_id: int, observation_id: str) -> dict:
+        """Send the queued orders once. This does not confirm their execution by the engine."""
+        return runtime.finish_turn(match_id, turn_id, observation_id)
+
+    @mcp.tool()
+    def get_units(unit_type: str = '', built: bool | None = None) -> dict:
+        """List own units in the current observation, optionally filtered by type and completion."""
+        obs = runtime.observation()
+        units = [u for u in obs.get('units', []) if (not unit_type or u.get('type', '').lower() == unit_type.lower())
+                 and (built is None or u.get('built') == built)]
+        return {'state': obs['state'], 'turn_id': obs.get('turn_id'), 'units': units}
+
+    @mcp.tool()
+    def get_enemy_contacts() -> dict:
+        """List contacts in the current player observation; absence does not mean destruction."""
+        obs = runtime.observation()
+        return {'state': obs['state'], 'turn_id': obs.get('turn_id'), 'last_seen_tick': obs.get('tick'),
+                'contacts': obs.get('enemies', [])}
+
+    @mcp.tool()
+    def get_build_options(actor: int) -> dict:
+        """List the build options of a currently observed own unit."""
+        obs = runtime.observation()
+        unit = next((u for u in obs.get('units', []) if u.get('id') == actor), None)
+        if unit is None:
+            raise ValueError('own unit not found in current observation')
+        return {'turn_id': obs.get('turn_id'), 'actor': actor, 'options': unit.get('build_options', [])}
+
+    @mcp.tool()
+    def get_map_info() -> dict:
+        """Return public map information available to the player."""
+        obs = runtime.observation()
+        keys = ('state', 'turn_id', 'tick', 'map_width', 'map_height', 'home', 'start_positions', 'metal_spots')
+        return {key: obs[key] for key in keys if key in obs}
+
+    @mcp.tool()
+    def get_recent_events(limit: int = 20) -> dict:
+        """Return changes inferred from player observations, not omniscient arena events."""
+        if not 1 <= limit <= 100:
+            raise ValueError('limit must be between 1 and 100')
+        with runtime.lock:
+            return {'events': copy.deepcopy(list(runtime.events)[-limit:])}
+
+    @mcp.tool()
+    def get_order_results(limit: int = 20) -> dict:
+        """Return aggregate engine results observed on later turns, not per-command confirmations."""
+        if not 1 <= limit <= 100:
+            raise ValueError('limit must be between 1 and 100')
+        with runtime.lock:
+            return {'results': copy.deepcopy(list(runtime.results)[-limit:])}
+
+    def stop_on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
+    try:
+        mcp.run(transport='stdio')
+    finally:
+        runtime.close()
+
+
+if __name__ == '__main__':
+    main()

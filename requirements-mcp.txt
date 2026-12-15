@@ -1,0 +1,2 @@
+# The Python MCP SDK provides the stdio transport and tool schemas.
+mcp>=1.12,<2
